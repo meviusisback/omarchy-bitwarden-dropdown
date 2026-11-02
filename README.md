@@ -32,7 +32,10 @@ app — no CLI, no session token in the plugin.
   `special_fallthrough` enabled (already set by the dropdown-terminal plugin),
   just clicking outside is enough.
 - **No secrets touched**: login and vault stay in the Bitwarden app. The
-  script only asks the compositor whether the window exists and where it is.
+  script reads window state from the compositor and, to check that the window
+  really is Bitwarden, `/proc/<pid>/exe` and `/proc/<pid>/cmdline` of the
+  matching pid; it launches the app when it is not running. It never reads or
+  writes vault data.
 
 ## Install
 
@@ -43,14 +46,14 @@ cd ~/.config/omarchy/plugins/meviusisback.bitwarden
 ./install.sh
 ```
 
-`install.sh` is idempotent (marked blocks, never duplicated) and only installs
-the window rule + keybind:
+`install.sh` is idempotent (marked blocks, never duplicated) and touches only
+the files it owns:
 
 1. copies `bitwarden-dropdown` to `~/.local/bin/` (mode 755, verified with `cmp`)
 2. copies `hypr/bitwarden.lua` to `~/.config/hypr/`
 3. adds the load hook to `~/.config/hypr/hyprland.lua`
 4. adds the `SUPER + SHIFT + B` keybind to `~/.config/hypr/bindings.lua`
-5. `hyprctl reload` + `hyprctl configerrors` check + assert of exactly 1 bind
+5. `hyprctl reload` + `hyprctl configerrors` check, and a warning when the keybind block is not exactly one bind
 
 Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
 
@@ -80,8 +83,8 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
   `~/.config/hypr/bindings.lua`, installed by `install.sh`.
 - Launch command: `LAUNCH` variable at the top of `bitwarden-dropdown`
   (default `/usr/bin/bitwarden-desktop`).
-- Window class: `hypr/bitwarden.lua` (default `Bitwarden`,
-  case-insensitive match).
+- Window class: `hypr/bitwarden.lua` (default `Bitwarden`; Hyprland's
+  window-rule matcher compares the class case-sensitively).
 
 ## How it works
 
@@ -95,22 +98,24 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
   dispatcher syntax (`hl.dsp.workspace.toggle_special`); the legacy
   `togglespecialworkspace` fails silently on this build.
 - Security: the plugin **never reads** the Bitwarden vault, passwords or
-  config — only window state via the compositor (`hyprctl`), with capped
-  output (4 MB) and a deadline (`timeout -k`). The toggle runs under `env -i`
-  with an explicit allowlist (converged for every invocation path, including
-  the keybind), absolute binaries, `python3 -I -E -s`. Window matching is on
-  `class` (case-insensitive) **and** verifies that `/proc/<pid>/cmdline`
-  mentions `bitwarden` (defends against class-spoof); `VISIBLE` is decided
-  structurally from `specialWorkspace.name` (defends against rename-spoof).
-  `flock` single-flight on the toggle (the keybind runs outside the QML
-  process).
-- Difference from the rest of the marketplace: the Omarchy marketplace already
-  has `io.github.elevate08.qs-bitwarden-cli` and `com.aktivesolutions.bw-vault`
-  (bw CLI, verified). This plugin is the only one that treats **the Bitwarden
-  GUI app as a dropdown** (same pattern as the Ente Auth plugin).
+  config — it asks the compositor for window state (`hyprctl`, capped output
+  4 MB, deadline `timeout -k`) and checks the owning pid's `/proc/<pid>/exe`
+  and `/proc/<pid>/cmdline` to confirm the window really is Bitwarden. The
+  toggle runs under `env -i` with an explicit allowlist (converged for every
+  invocation path, including the keybind), absolute binaries, `python3 -I -E
+  -s`. Whether the window is *there* (`PRESENT`) is decided on `class`
+  (case-insensitive) plus a `/proc/<pid>/cmdline` substring check for
+  `bitwarden`, with an `/proc/<pid>/exe` check when that link is readable — an
+  unreadable exe defers to the cmdline test rather than failing closed.
+  `VISIBLE` is decided separately and structurally from `specialWorkspace.name`
+  (defends against rename-spoof). Pulling a stray window into the special
+  workspace is best-effort and matches on class only, so it is not covered by
+  the pid check. `flock` gives single-flight on the toggle (the keybind runs
+  outside the QML process).
 
-Tests (hermetic suite: stdlib, no compositor/network — extracts the real
-Python helpers from the script and drives them with JSON fixtures):
+Tests (stdlib, no network, no live compositor needed — extracts the real Python
+helpers from the script and drives them with JSON fixtures; a handful of tests
+execute the script's status verb, which calls the stock `hyprctl`):
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -130,7 +135,10 @@ omarchy plugin remove meviusisback.bitwarden
 ```
 
 Removes script, rule, hook and keybind, then `hyprctl reload`. Only a `*.bak`
-backup remains if one was created (delete it by hand if unneeded).
+backup remains if one was created (delete it by hand if unneeded); the
+single-instance lock in `$XDG_RUNTIME_DIR` is left behind too — it is a lock
+file, so removing it while another toggle still holds it would defeat its
+purpose.
 
 ## License
 
