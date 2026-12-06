@@ -122,11 +122,12 @@ def safe_addr(a):
     return a if isinstance(a, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,32}", a) else "none"
 def safe_name(s):
     return s if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", s) else "none"
-# Positive launch identity (HIGH): no substring matching. A window must carry an
-# exact known argv token (packaged launcher or app.asar path), and a readable
-# /proc/<pid>/exe must be an exact allowed basename under a system prefix. The
-# real Chromium-sandboxed app has EACCES on exe; it falls back to the exact argv
-# token, not to a substring.
+# Launch-shape identity (bar-raiser, not authentication): no substring match.
+# A window must carry an exact known argv token (packaged launcher or app.asar
+# path), and a readable /proc/<pid>/exe must be an exact allowed basename under
+# a system prefix. The real Chromium-sandboxed app has EACCES on exe and falls
+# back to the exact argv token. argv is self-declared, so any same-user process
+# can present it; this defeats class-only spoofs, not a hostile same-UID app.
 LAUNCH_TOKENS = {
     "/usr/bin/bitwarden-desktop", "/usr/bin/bitwarden",
     "/opt/bitwarden/bitwarden", "/opt/bitwarden/resources/app.asar",
@@ -154,7 +155,8 @@ def exe_ok(link):
 def identity_ok(exe, args):
     # IDENTITY = argv_ok(args) AND (exe unreadable OR exe_ok(exe)). This is a
     # conjunction, never an OR fallback: a generic Electron exe under /usr or
-    # /app cannot identify Bitwarden on its own.
+    # /app cannot identify Bitwarden on its own. argv is self-declared, so this
+    # is a launch-shape check, not authentication.
     return argv_ok(args) and (exe is None or exe_ok(exe))
 try:
     data = json.load(sys.stdin)
@@ -182,15 +184,11 @@ for c in data:
             exe = None  # unreadable (sandboxed/dumpable=0): defer to argv
         with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
             raw = fh.read(4096)
-        args = []
-        for part in raw.split(b"\x00"):
-            if not part:
-                continue
-            # Real /proc/cmdline is NUL-separated. Hermetic fixtures in this
-            # repo use spaces; accept that shape too without weakening the
-            # exact-token check below.
-            args.extend(x for x in part.split(b" ") if x)
-        args = [x.decode("utf-8", "surrogateescape") for x in args]
+        # /proc/<pid>/cmdline is NUL-separated: each element is one argv entry.
+        # Do not split on spaces -- a single argument that merely contains the
+        # launcher text is not an exact launch token.
+        args = [x.decode("utf-8", "surrogateescape")
+                for x in raw.split(b"\x00") if x]
         if not identity_ok(exe, args):
             continue  # class spoof: no positive Bitwarden identity
     except (OSError, ValueError, TypeError):
@@ -236,7 +234,7 @@ if exp_pid <= 1:
     print("0 none"); raise SystemExit
 def safe_wsw(w):
     return w if re.fullmatch(r"[A-Za-z0-9_:.-]{1,64}", w or "") else "none"
-# Positive launch identity (HIGH): see CLIENTS_PY. No substring matching.
+# Launch-shape identity (bar-raiser, not authentication): see CLIENTS_PY.
 LAUNCH_TOKENS = {
     "/usr/bin/bitwarden-desktop", "/usr/bin/bitwarden",
     "/opt/bitwarden/bitwarden", "/opt/bitwarden/resources/app.asar",
@@ -264,7 +262,8 @@ def exe_ok(link):
 def identity_ok(exe, args):
     # IDENTITY = argv_ok(args) AND (exe unreadable OR exe_ok(exe)). This is a
     # conjunction, never an OR fallback: a generic Electron exe under /usr or
-    # /app cannot identify Bitwarden on its own.
+    # /app cannot identify Bitwarden on its own. argv is self-declared, so this
+    # is a launch-shape check, not authentication.
     return argv_ok(args) and (exe is None or exe_ok(exe))
 try:
     data = json.load(sys.stdin)
@@ -292,13 +291,11 @@ for c in data:
             exe = None
         with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
             raw = fh.read(4096)
-        args = []
-        for part in raw.split(b"\x00"):
-            if not part:
-                continue
-            # Real /proc/cmdline is NUL-separated; fixtures may use spaces.
-            args.extend(x for x in part.split(b" ") if x)
-        args = [x.decode("utf-8", "surrogateescape") for x in args]
+        # /proc/<pid>/cmdline is NUL-separated: each element is one argv entry.
+        # No space splitting: a token merely contained inside an argument is not
+        # an exact launch token.
+        args = [x.decode("utf-8", "surrogateescape")
+                for x in raw.split(b"\x00") if x]
         if not identity_ok(exe, args):
             continue  # no positive Bitwarden identity
     except (OSError, ValueError, TypeError):

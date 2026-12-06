@@ -113,24 +113,26 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
   `togglespecialworkspace` fails silently on this build.
 - Security: the plugin **never reads** the Bitwarden vault, passwords or
   config — it asks the compositor for window state (`hyprctl`, capped output
-  4 MB, deadline `timeout -k`) and checks the owning pid's `/proc/<pid>/exe`
-  and `/proc/<pid>/cmdline` to confirm the window really is Bitwarden. Identity
-  is positive, not substring-based: an exact known launch token (the packaged
-  launcher or an `app.asar` path) must appear in argv, and a readable
-  `/proc/<pid>/exe` must be an allowed basename under a system prefix; the real
-  Chromium-sandboxed app has an unreadable exe and falls back to the exact argv
-  token. The toggle runs under `env -i` with an explicit allowlist (converged
-  for every invocation path, including the keybind), absolute binaries,
-  `python3 -I -E -s`. `VISIBLE` is raw monitor state plus identity: the
-  bar/status answer is visible only when a process-verified Bitwarden window is
-  on the shown `special:bitwarden` (defends against rename-spoof and keeps a
-  different window parked there from reading as Bitwarden). Moving/showing
-  uses the captured window address + pid, not a class lookup. `flock` gives
-  single-flight on the toggle (the keybind runs outside the QML process).
-  `special:bitwarden` can also contain windows placed there by a user rule, so
-  the overlay itself is **not** proof of what you are seeing; nothing in this
-  plugin moves an unverified window there, and `status`/the hide path only
-  claims the identity they actually re-read.
+  4 MB, deadline `timeout -k`) and compares the owning pid's
+  `/proc/<pid>/exe` and `/proc/<pid>/cmdline` with Bitwarden launch shapes.
+  This is a **self-declared launch identity plus a readable-exe sanity check,
+  not authentication**: argv is process-controlled, the `app.asar` branch
+  matches a path shape (it does not prove the file exists), and `electron`
+  under a system prefix only proves the binary is some Electron. Any same-user
+  process can present that identity. The check is still a useful bar-raiser
+  against a class-only spoof; it is not a security boundary against a hostile
+  same-UID process. The toggle runs under `env -i` with an explicit allowlist
+  (converged for every invocation path, including the keybind), absolute
+  binaries, `python3 -I -E -s`. `VISIBLE` is raw monitor state plus identity:
+  the bar/status answer is visible only when a process-matching Bitwarden
+  window is on the shown `special:bitwarden` (defends against rename-spoof and
+  keeps a different window parked there from reading as Bitwarden).
+  Moving/showing uses the captured window address + pid, not a class lookup.
+  `flock` gives single-flight on the toggle (the keybind runs outside the QML
+  process). `special:bitwarden` can also contain windows placed there by a user
+  rule, so the overlay itself is **not** proof of what you are seeing; nothing
+  in this plugin moves an unverified window there, and `status`/the hide path
+  only claims the identity they actually re-read.
 
 Tests (stdlib, no network, no live compositor needed — extracts the real Python
 helpers from the script and drives them with JSON fixtures; a handful of tests
@@ -143,7 +145,7 @@ python3 -m unittest discover -s tests -v
 python3 tests/guard_sweep.py    # deletes each guard in a scratch copy, asserts its named test fails
 ```
 
-Covers class matching, positive process identity (exact argv token, `/tmp`
+Covers class matching, launch-shape identity (exact argv token, `/tmp`
 exe and substring spoof rejection), charset-validation of the workspace name,
 window identity capture/admission (same-class substitution, address-only
 mismatch, mid-toggle change refused), identity-aware visibility parsing,

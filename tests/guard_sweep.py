@@ -36,6 +36,14 @@ CASES = [
         "test_parsing.TestWindowIdentity.test_admission_rejects_tmp_electron_exe",
     ),
     (
+        "NUL-only argv (no space split)",
+        "bitwarden-dropdown",
+        '        args = [x.decode("utf-8", "surrogateescape")\n                for x in raw.split(b"\\x00") if x]',
+        '        args = [x.decode("utf-8", "surrogateescape")\n                for part in raw.split(b"\\x00") if part for x in part.split(b" ") if x]',
+        2,
+        "test_parsing.TestClientMatch.test_token_inside_one_argv_entry_is_rejected",
+    ),
+    (
         "identity composition AND (not OR fallback)",
         "bitwarden-dropdown",
         "return argv_ok(args) and (exe is None or exe_ok(exe))",
