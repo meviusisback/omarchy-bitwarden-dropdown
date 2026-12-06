@@ -55,6 +55,14 @@ the files it owns:
 4. adds the `SUPER + SHIFT + B` keybind to `~/.config/hypr/bindings.lua`
 5. `hyprctl reload` + `hyprctl configerrors` check, and a warning when the keybind block is not exactly one bind
 
+The helper and rule files are ownership-checked: a file that differs from both
+the shipped version and the hash recorded by the previous install (a local
+customization, or an unrelated file) is **kept** and reported instead of being
+overwritten. `./install.sh install --force` (and `uninstall --force`) is the
+explicit confirmation to replace/remove it; the replaced file is backed up as
+`*.bak`, `*.bak.1`, ... first. Uninstall removes only helper/rule files that are
+still unmodified plugin-owned files.
+
 Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
 
 ## Usage
@@ -88,14 +96,17 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
 
 ## How it works
 
-- `hypr/bitwarden.lua` — window rule: the `Bitwarden` class goes to
-  `special:bitwarden`, floating, centered under the bar. The size is NOT
-  forced: the Bitwarden app decides its size and adapts the layout (forcing a
-  fixed 70%x50% box cut off the content at the bottom).
+- `hypr/bitwarden.lua` — window look only: the `Bitwarden` class is floating,
+  centered and bordered. It deliberately does **not** assign a workspace, so a
+  class match alone is never admitted to the dropdown.
 - `bitwarden-dropdown` — toggle script: if the app runs hidden it shows it,
   if visible it hides it, if not running it launches it
-  (`/usr/bin/bitwarden-desktop`, pacman). It uses the Hyprland 0.56 Lua
-  dispatcher syntax (`hl.dsp.workspace.toggle_special`); the legacy
+  (`/usr/bin/bitwarden-desktop`, pacman). The presence read also captures the
+  verified window's compositor address and pid; the script moves only that
+  address to `special:bitwarden` and re-checks its identity immediately before
+  showing (a replaced window is a new capture, never a silent substitution).
+  It uses the Hyprland 0.56 Lua dispatcher syntax
+  (`hl.dsp.workspace.toggle_special`); the legacy
   `togglespecialworkspace` fails silently on this build.
 - Security: the plugin **never reads** the Bitwarden vault, passwords or
   config — it asks the compositor for window state (`hyprctl`, capped output
@@ -108,22 +119,24 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
   `bitwarden`, with an `/proc/<pid>/exe` check when that link is readable — an
   unreadable exe defers to the cmdline test rather than failing closed.
   `VISIBLE` is decided separately and structurally from `specialWorkspace.name`
-  (defends against rename-spoof). Pulling a stray window into the special
-  workspace is best-effort and matches on class only, so it is not covered by
-  the pid check. `flock` gives single-flight on the toggle (the keybind runs
-  outside the QML process).
+  (defends against rename-spoof). Moving/showing uses the captured window
+  address + pid, not a class lookup. `flock` gives single-flight on the toggle
+  (the keybind runs outside the QML process).
 
 Tests (stdlib, no network, no live compositor needed — extracts the real Python
 helpers from the script and drives them with JSON fixtures; a handful of tests
-execute the script's status verb, which calls the stock `hyprctl`):
+execute the script's status verb, which calls the stock `hyprctl`; install tests
+run the real `install.sh` in a temporary HOME):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
 Covers class matching, charset-validation of the workspace name, class-spoof
-via /proc, structural visibility parsing, rename-spoof and hostile fixtures
-(garbage, oversized, unicode).
+via /proc, window identity capture/admission (same-class substitution, new
+capture after a window is replaced), structural visibility parsing,
+rename-spoof and hostile fixtures (garbage, oversized, unicode), plus install
+ownership/preservation and `--force` backup behavior.
 
 ## Removal
 
@@ -134,11 +147,12 @@ omarchy plugin disable meviusisback.bitwarden
 omarchy plugin remove meviusisback.bitwarden
 ```
 
-Removes script, rule, hook and keybind, then `hyprctl reload`. Only a `*.bak`
-backup remains if one was created (delete it by hand if unneeded); the
-single-instance lock in `$XDG_RUNTIME_DIR` is left behind too — it is a lock
-file, so removing it while another toggle still holds it would defeat its
-purpose.
+Removes the plugin-owned script and rule (only while they still match what was
+installed), the hook and the keybind, then `hyprctl reload`. A locally modified
+helper/rule is kept and reported; use `./install.sh uninstall --force` to remove
+it (backed up first). Backups and the single-instance lock in `$XDG_RUNTIME_DIR`
+are left behind; the lock is deliberate — removing it while another toggle
+still holds it would defeat its purpose.
 
 ## License
 

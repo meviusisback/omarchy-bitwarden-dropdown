@@ -6,6 +6,12 @@
 # class exists and shows/hides the special workspace. The Bitwarden app itself
 # owns the login and the vault -- this script never reads vault/credential files.
 #
+# Window identity: the presence check captures the compositor window address
+# (plus pid/class) in the same clients read that verifies the process, and the
+# presentation path moves/admits only that exact address. A different window
+# with the same class is never substituted; a fresh capture after the window is
+# replaced is treated as a new identity, never as the old one.
+#
 # argv-only exec; single fixed class/workspace constants below, never external
 # input. APP_CLASS is a fixed literal validated at authoring time against the
 # host (charset [A-Za-z0-9._-]+), it never flows from argv/env/config.
@@ -88,20 +94,32 @@ FLOCK=/usr/bin/flock
 # keep the PYEOF markers and the code shape stable.
 
 # CLIENTS_PY: stdin = hyprctl clients -j JSON (already 4MB-capped upstream).
-# stdout = "<PRESENT> <WSW>" two whitespace-safe tokens, consumed by `read`
-# (NEVER eval -- a compositor workspace NAME is attacker-influenceable and must
-# not be re-parsed as shell). WSW is charset-validated before it is emitted.
+# Default stdout = "<PRESENT> <WSW>" two whitespace-safe tokens, consumed by
+# `read` (NEVER eval -- a compositor workspace NAME is attacker-influenceable
+# and must not be re-parsed as shell). WSW is charset-validated before it is
+# emitted.
+# With IDENTITY=1 (the toggle path) the identity of the SAME verified window is
+# captured in the SAME read: "1 <ws> <address> <pid> <class>". The address is
+# the compositor window handle (0x + hex only), so presentation can name the
+# exact window that passed the process check instead of re-selecting a class.
 # A window whose CLASS matches but whose /proc/<pid>/cmdline does NOT mention
 # 'bitwarden' is treated as a spoof and skipped (defeats class-spoof pulls).
+# A verified process without a usable window address is skipped too: no
+# identity means nothing is safe to present.
 # PROC_ROOT is overridable for hermetic tests; default is the real /proc.
 read -r -d '' CLIENTS_PY <<'PYEOF' || true
 import json, os, re, sys
 want = (os.environ.get("APP", "") or "").lower()
 proc_root = os.environ.get("PROC_ROOT", "/proc")
+identity = os.environ.get("IDENTITY") == "1"
 if not want:
     print("0 none"); raise SystemExit  # fail closed: an empty APP must match nothing
 def safe_wsw(w):
     return w if re.fullmatch(r"[A-Za-z0-9_:.-]{1,64}", w or "") else "none"
+def safe_addr(a):
+    return a if isinstance(a, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,32}", a) else "none"
+def safe_name(s):
+    return s if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", s) else "none"
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -138,6 +156,76 @@ for c in data:
             continue  # class spoof: a different app masquerading as Bitwarden
     except (OSError, ValueError, TypeError):
         continue  # fail closed: any pid/proc anomaly -> skip, never trust class
+    ws = c.get("workspace")
+    wsw = str(ws.get("name", "")) if isinstance(ws, dict) else "none"
+    if identity:
+        addr = safe_addr(c.get("address"))
+        cls = safe_name(c.get("class"))
+        if addr == "none" or cls == "none":
+            continue  # verified process but no presentable window handle
+        print("1 %s %s %d %s" % (safe_wsw(wsw), addr, pid_i, cls))
+    else:
+        print("1 " + safe_wsw(wsw))
+    raise SystemExit
+print("0 none")
+PYEOF
+
+# ADMIT_PY: stdin = a FRESH hyprctl clients -j read. Verifies that the exact
+# window captured by CLIENTS_PY is still present and presentable: same
+# compositor address AND same pid AND same class (case-insensitive) AND the
+# same /proc process checks. Output "1 <ws>" only for that window; a same-class
+# window with a different address/pid is rejected ("0 none"). Malformed input
+# -> "2 err". This is the admission guard: presentation never falls back to
+# "first window with class Bitwarden".
+# PROC_ROOT is overridable for hermetic tests; default is the real /proc.
+read -r -d '' ADMIT_PY <<'PYEOF' || true
+import json, os, re, sys
+want = (os.environ.get("APP", "") or "").lower()
+addr = os.environ.get("EXPECT_ADDR", "")
+pid_e = os.environ.get("EXPECT_PID", "")
+proc_root = os.environ.get("PROC_ROOT", "/proc")
+if not want or not re.fullmatch(r"0x[0-9a-fA-F]{1,32}", addr or ""):
+    print("0 none"); raise SystemExit  # fail closed: empty APP/address matches nothing
+try:
+    exp_pid = int(pid_e)
+except (TypeError, ValueError):
+    print("0 none"); raise SystemExit
+if exp_pid <= 1:
+    print("0 none"); raise SystemExit
+def safe_wsw(w):
+    return w if re.fullmatch(r"[A-Za-z0-9_:.-]{1,64}", w or "") else "none"
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("2 err"); raise SystemExit
+if not isinstance(data, list):
+    print("2 err"); raise SystemExit
+for c in data:
+    if not isinstance(c, dict):
+        continue
+    if str(c.get("class", "") or "").lower() != want:
+        continue
+    # IDENTITY MATCH BEFORE ADMIT: only the captured window handle may pass.
+    if c.get("address") != addr:
+        continue
+    try:
+        pid_i = int(c.get("pid"))
+        if pid_i != exp_pid or pid_i <= 1:
+            continue  # pid/class pairing must match the captured identity
+        try:
+            exe = os.readlink("%s/%d/exe" % (proc_root, pid_i))
+        except OSError:
+            exe = None
+        if exe is not None:
+            exe_l = exe.lower()
+            if "electron" not in exe_l and "bitwarden" not in exe_l:
+                continue
+        with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
+            cl = fh.read(4096).replace(b"\x00", b" ").lower()
+        if b"bitwarden" not in cl:
+            continue
+    except (OSError, ValueError, TypeError):
+        continue
     ws = c.get("workspace")
     wsw = str(ws.get("name", "")) if isinstance(ws, dict) else "none"
     print("1 " + safe_wsw(wsw)); raise SystemExit
@@ -181,22 +269,48 @@ hypr_cap() {
   "$TIMEOUT_BIN" -k 1 "$dl" "$HYPRCTL" "$@" 2>/dev/null | /usr/bin/head -c 4194304
 }
 
-# PRESENT + the window's workspace in ONE capped clients read. Output exactly
-# two tokens (consumed via `read`). We capture python's stdout and take its
-# FIRST line, then validate to the expected shape, so a pipefail-triggered
-# pipeline (hyprctl nonzero while python still printed) can never stack a
-# second fallback line onto the result (caught in round 2: `0\n0` broke the
-# exact-match consumers). Output is a 3-state contract: "1 <ws>" (present),
-# "0 none" (genuinely absent), "2 err" (read/parse failure -- the caller must
-# NOT treat this as absence, which is what made a truncated JSON relaunch a
-# running app, M3).
-clients_state() {
+# CAPTURE: PRESENT + workspace + window identity in ONE capped clients read.
+# Output is a 5-token contract: "1 <ws> <address> <pid> <class>" (present and
+# presentable), "0 none none none none" (genuinely absent), or "2 err none none
+# none none" (read/parse failure -- the caller must NOT treat this as absence,
+# which is what made a truncated JSON relaunch a running app, M3). The identity
+# comes from the same read that proves the process, so presentation can be bound
+# to exactly the window the process check verified.
+# Tokens are re-validated here (defence in depth) so even a hijacked helper
+# cannot inject a non-hex address or a shell-active class into the caller.
+capture_state() {
+  local out p ws a pid cls
+  out="$(hypr_cap 1 clients -j | APP="$APP_CLASS" IDENTITY=1 PROC_ROOT="${PROC_ROOT:-/proc}" "$PYTHON3" -I -E -s -c "$CLIENTS_PY" 2>/dev/null || true)"
+  out="${out%%$'\n'*}"
+  case "$out" in
+    "1 "*)
+      read -r p ws a pid cls <<<"$out"
+      case "$ws" in ''|*[!A-Za-z0-9_:.-]*) ws="bad" ;; esac
+      case "$a" in 0x*[!0-9a-fA-F]*) a="bad" ;; 0x?*) ;; *) a="bad" ;; esac
+      case "$pid" in ''|*[!0-9]*) pid="bad" ;; esac
+      case "$cls" in ''|*[!A-Za-z0-9._-]*) cls="bad" ;; esac
+      if [ "$ws" != "bad" ] && [ "$a" != "bad" ] && [ "$pid" != "bad" ] && [ "$cls" != "bad" ]; then
+        printf '1 %s %s %s %s\n' "$ws" "$a" "$pid" "$cls"
+      else
+        printf '2 err none none none\n'
+      fi
+      ;;
+    ""|"2 "*) printf '2 err none none none\n' ;;  # empty (interpreter death) != genuine absence
+    *) printf '0 none none none none\n' ;;
+  esac
+}
+
+# ADMISSION: a FRESH capped clients read must contain the exact captured
+# identity. Output exactly "1 <ws>" (admitted), "0 none" (that window is gone
+# or a different same-class window is all that remains), or "2 err" (read
+# failure). Never falls back to a class-only match.
+admit_window() {
   local out
-  out="$(hypr_cap 1 clients -j | APP="$APP_CLASS" PROC_ROOT="${PROC_ROOT:-/proc}" "$PYTHON3" -I -E -s -c "$CLIENTS_PY" 2>/dev/null || true)"
+  out="$(hypr_cap 1 clients -j | APP="$APP_CLASS" EXPECT_ADDR="${1:-}" EXPECT_PID="${2:-}" PROC_ROOT="${PROC_ROOT:-/proc}" "$PYTHON3" -I -E -s -c "$ADMIT_PY" 2>/dev/null || true)"
   out="${out%%$'\n'*}"
   case "$out" in
     "1 "*) printf '%s\n' "$out" ;;
-    ""|"2 "*) printf '2 err\n' ;;  # empty (interpreter death) != genuine absence
+    ""|"2 "*) printf '2 err\n' ;;
     *) printf '0 none\n' ;;
   esac
 }
@@ -215,11 +329,21 @@ visible_now() {
   esac
 }
 
-# Pull a stray Bitwarden window (running outside our special workspace) into
-# it. Best-effort: float/size come from the window rule at first map.
-# Bounded (timeout -k 1 3): a wedged dispatch must never hang the toggle.
+# Pull a stray Bitwarden window (running outside our special workspace) into it
+# by the ADDRESS the capture verified -- never "first window whose class is
+# Bitwarden". A same-class impostor can therefore never be moved or shown here.
+# Address is re-validated as plain hex before it is interpolated into Lua.
+# Best-effort: float/size come from the window rule (which no longer assigns a
+# workspace) at first map. Bounded (timeout -k 1 3): a wedged dispatch must
+# never hang the toggle.
 pull_into_special() {
-  "$TIMEOUT_BIN" -k 1 3 "$HYPRCTL" eval 'local t; for _, w in ipairs(hl.get_windows()) do if w.class == "Bitwarden" then t = w; break end end; if t then hl.dispatch(hl.dsp.window.move({ window = t, workspace = "special:bitwarden" })) end' >/dev/null 2>&1 || true
+  local addr="${1:-}"
+  case "$addr" in
+    0x*[!0-9a-fA-F]*) return 0 ;;   # not a plain hex address: refuse
+    0x?*) ;;
+    *) return 0 ;;                   # empty/missing: move nothing
+  esac
+  "$TIMEOUT_BIN" -k 1 3 "$HYPRCTL" eval "local t; for _, w in ipairs(hl.get_windows()) do if w.address == \"$addr\" then t = w; break end end; if t then hl.dispatch(hl.dsp.window.move({ window = t, workspace = \"special:bitwarden\" })) end" >/dev/null 2>&1 || true
 }
 
 
@@ -255,6 +379,36 @@ hide_ws() {
     [ "$v" = "0" ] && return 0
   done
   die "could not hide the dropdown (still visible after 3 tries)"
+}
+
+# Bind presentation to the captured identity. Moves only the captured address;
+# if a fresh read finds a NEW verified window it updates the capture to that
+# identity (a new capture, never a substitution under the old one), then needs
+# an exact address+pid admission immediately before the workspace is shown.
+# Dies closed when no matching window can be admitted.
+admit_for_presentation() {
+  local st ws a pid cls
+  if [ "${WSW:-none}" != "$WSFULL" ]; then
+    pull_into_special "$WADDR"
+    "$SLEEP" 0.3
+  fi
+  read -r st ws a pid cls < <(capture_state 9>&-) \
+    || { st=0; ws=none; a=none; pid=none; cls=none; }
+  if [ "$st" = "2" ]; then die "compositor read failed during admission"; fi
+  if [ "$st" != "1" ]; then die "verified Bitwarden window disappeared before it could be shown"; fi
+  WSW="$ws"
+  if [ "$a" != "$WADDR" ] || [ "$pid" != "$WPID" ]; then
+    # The old window is gone; a different verified window is a NEW capture.
+    WADDR="$a"; WPID="$pid"; WCLS="$cls"
+  fi
+  if [ "$WSW" != "$WSFULL" ]; then
+    pull_into_special "$WADDR"
+    "$SLEEP" 0.3
+  fi
+  read -r st ws < <(admit_window "$WADDR" "$WPID") || { st=0; ws=none; }
+  if [ "$st" = "2" ]; then die "compositor read failed during admission"; fi
+  if [ "$st" != "1" ]; then die "captured window identity is no longer present; refusing to show it"; fi
+  if [ "$ws" != "$WSFULL" ]; then die "verified window is not on $WSFULL; refusing to show it"; fi
 }
 
 case "${1:-toggle}" in
@@ -295,7 +449,8 @@ fi
 exec 9>>"$LOCK" || die "cannot open lock: $LOCK"
 $FLOCK -n 9 || exit 0
 
-read -r PRESENT WSW < <(clients_state 9>&-) || { PRESENT=0; WSW=none; }
+read -r PRESENT WSW WADDR WPID WCLS < <(capture_state 9>&-) \
+  || { PRESENT=0; WSW=none; WADDR=none; WPID=none; WCLS=none; }
 # M3: a failed read (PRESENT=2) must NOT be read as "absent" -- that would take
 # the launch branch and relaunch a running app. Refuse to act (exit 1, clear
 # error) and let the next toggle retry instead.
@@ -324,7 +479,8 @@ if [ "$PRESENT" = "0" ]; then
   local_i=0
   for ((local_i = 0; local_i < 60; local_i++)); do
     "$SLEEP" 0.5
-    read -r PRESENT WSW < <(clients_state 9>&-) || { PRESENT=0; WSW=none; }
+    read -r PRESENT WSW WADDR WPID WCLS < <(capture_state 9>&-) \
+      || { PRESENT=0; WSW=none; WADDR=none; WPID=none; WCLS=none; }
     [ "$PRESENT" = "1" ] && break
   done
   # After the wait loop, anything other than a confirmed "1" (absent OR read
@@ -338,18 +494,20 @@ if [ "$PRESENT" = "0" ]; then
   # we already hid): show only if still hidden, else a fast window that mapped
   # already-visible would be hide-then-reshown (flicker), and a stale VISIBLE=1
   # would wrongly skip the show (caught live / reviewer logic bug).
+  # Admission runs even when already visible: only the captured address is
+  # moved into the dropdown, and only it may be shown.
+  admit_for_presentation
   VISIBLE="$(visible_now)"
   if [ "$VISIBLE" = "0" ]; then
     show_ws
   fi
 else
-  if [ "$WSW" != "none" ] && [ "$WSW" != "$WSFULL" ]; then
-    pull_into_special
-    "$SLEEP" 0.3
-    VISIBLE="$(visible_now)"
-  fi
   if [ "$VISIBLE" = "0" ]; then
-    show_ws              # running but hidden -> show
+    # Running but hidden -> bind presentation to the captured identity, then
+    # show. admit_for_presentation pulls only the verified address if the
+    # window is still on a normal workspace.
+    admit_for_presentation
+    show_ws
   else
     hide_ws              # visible -> hide (verified, bounded retries)
   fi

@@ -1,6 +1,14 @@
 #!/usr/bin/bash
 # install.sh - install/uninstall the Bitwarden dropdown (host-side).
-# Idempotent: marker-keyed blocks, never duplicated. Usage: ./install.sh [uninstall]
+# Idempotent: marker-keyed blocks, never duplicated. Usage: ./install.sh [install|uninstall] [--force]
+#
+# Ownership discipline (verifier finding): the helper and rule files are only
+# overwritten/removed when they still match what this plugin installed. A file
+# whose content differs from both the shipped file and the recorded hash of the
+# previous install (a local customization or an unrelated file) is KEPT and
+# reported; --force is the explicit confirmation to replace/remove it, and a
+# backup is written first. Uninstall removes only plugin-owned, unmodified
+# files. Owned hashes live in $HOME/.local/state/meviusisback.bitwarden-dropdown/.
 #
 # Write discipline (review findings): refuse symlinked targets (including .bak
 # destinations and, on uninstall, the config files themselves), pre-check every
@@ -21,8 +29,26 @@ BIN_DST="$HOME_DIR/.local/bin/bitwarden-dropdown"
 RULES_DST="$HOME_DIR/.config/hypr/bitwarden.lua"
 HYPR_LUA="$HOME_DIR/.config/hypr/hyprland.lua"
 BIND_LUA="$HOME_DIR/.config/hypr/bindings.lua"
+STATE_DIR="$HOME_DIR/.local/state/$MARKER"
+STATE_FILE="$STATE_DIR/installed-files"
+# sha256 of the files shipped by earlier releases (1.0.0-1.0.3). Installs made
+# before the ownership record existed are still plugin-owned when their content
+# matches one of these; a locally edited copy does not match and is kept.
+LEGACY_HELPER_HASHES="
+2bf8f487bf230e4e1fd27efa66f29d8e730ca1466f6422de49b6f0cd07d85bce
+3652e203c65d54777ee2bf392bfdb6f6fbbbf344066229bf69ef123d09b5d6bb
+5ffd39679b6add9644d0c9bd5801ebb33c61337d5e286b5b1e74acb282fe349d
+9233c5e839250c8ada02dada0b8dc2cf4a5603947f4fba8cf34026d6c350f401
+a50af3d09842ef627879bde747f8129afb5f0185272bd5ed4be11ff9dfdaf783
+bfa2127b5784ae919d4edef3c8ee5cfda53fcedd799ea26270a2d8dfd8494089
+d3e33223648b4cccdae5ec04949af4cbd3041082a90484adbafd95ffbf2c348d"
+LEGACY_RULE_HASHES="
+1aa5daa54c11ff0c218555a338a18c77e0d99e6eb85b48c5aca2c0f8651217be
+6507c8b65093c0ff5d1daf169b2181c1a1f88777ed5bb93e09082b6f29d57606
+f53600bf763e8005cde82769f4e073c80d50debfcff197da1c5520817413f13a"
 msg() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+FORCE=0   # set to 1 by --force; explicit confirmation to replace/remove
 
 BIND_BEGIN="-- BEGIN $MARKER"
 BIND_END="-- END $MARKER"
@@ -41,7 +67,7 @@ HOOK_DO="do local path = (os.getenv(\"XDG_CONFIG_HOME\") or os.getenv(\"HOME\") 
 for _t in /usr/bin/hyprctl /usr/bin/sleep /usr/bin/python3 /usr/bin/bash \
           /usr/bin/dirname /usr/bin/install /usr/bin/cmp /usr/bin/mkdir \
           /usr/bin/grep /usr/bin/cp /usr/bin/rm /usr/bin/head \
-          /usr/bin/timeout; do
+          /usr/bin/timeout /usr/bin/sha256sum /usr/bin/mv; do
   [ -x "$_t" ] || die "missing trusted tool: $_t"
 done
 HYPRCTL=/usr/bin/hyprctl
@@ -60,6 +86,157 @@ refuse_link() {
   [ ! -L "$p" ] || die "refusing to write $p: it is a symlink"
   d="$(/usr/bin/dirname -- "$p")"
   [ ! -L "$d" ] || die "refusing to write into $d: it is a symlink"
+}
+
+# Content hash of a regular file (empty stdout + nonzero when unreadable).
+file_hash() {
+  local line
+  line="$(/usr/bin/sha256sum -- "$1" 2>/dev/null)" || return 1
+  printf '%s\n' "${line%% *}"
+}
+
+# Hash recorded for a path by a previous successful install, if any. The state
+# file is a simple "hash<TAB>path" list; reading it never executes anything.
+owned_hash_for() {
+  local want="$1" h p
+  [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 0
+  while IFS=$'\t' read -r h p; do
+    [ -n "${p:-}" ] || continue
+    if [ "$p" = "$want" ]; then
+      printf '%s\n' "$h"
+      return 0
+    fi
+  done < "$STATE_FILE"
+  return 0
+}
+
+# True when an existing file is byte-identical to a file an earlier release
+# shipped (ownership for installs that predate the state record).
+is_known_previous_install() {
+  local dest="$1" h x list
+  h="$(file_hash "$dest")" || return 1
+  case "$dest" in
+    "$BIN_DST") list="$LEGACY_HELPER_HASHES" ;;
+    "$RULES_DST") list="$LEGACY_RULE_HASHES" ;;
+    *) return 1 ;;
+  esac
+  for x in $list; do
+    [ "$h" = "$x" ] && return 0
+  done
+  return 1
+}
+
+# Atomically record (or refresh) the hash this plugin installed at a path.
+state_set() {
+  local path="$1" h tmp
+  h="$(file_hash "$path")" || return 1
+  /usr/bin/mkdir -p -- "$STATE_DIR"
+  [ ! -L "$STATE_DIR" ] || die "refusing to use symlinked state dir: $STATE_DIR"
+  [ ! -L "$STATE_FILE" ] || die "refusing to write symlinked state file: $STATE_FILE"
+  tmp="$STATE_FILE.tmp.$$"
+  if [ -f "$STATE_FILE" ]; then
+    while IFS=$'\t' read -r oh op; do
+      [ -n "${op:-}" ] || continue
+      [ "$op" = "$path" ] && continue
+      printf '%s\t%s\n' "$oh" "$op"
+    done < "$STATE_FILE" > "$tmp"
+  else
+    : > "$tmp"
+  fi
+  printf '%s\t%s\n' "$h" "$path" >> "$tmp"
+  /usr/bin/mv -f -- "$tmp" "$STATE_FILE"
+}
+
+# Forget a path after it was removed.
+state_drop() {
+  local path="$1" tmp
+  [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 0
+  tmp="$STATE_FILE.tmp.$$"
+  while IFS=$'\t' read -r h p; do
+    [ -n "${p:-}" ] || continue
+    [ "$p" = "$path" ] && continue
+    printf '%s\t%s\n' "$h" "$p"
+  done < "$STATE_FILE" > "$tmp"
+  /usr/bin/mv -f -- "$tmp" "$STATE_FILE"
+}
+
+# Never clobber an older backup: .bak, then .bak.1, .bak.2, ...
+backup_existing() {
+  local src="$1" dest="${1}.bak" n=1
+  while [ -e "$dest" ] || [ -L "$dest" ]; do
+    dest="${1}.bak.$n"
+    n=$((n + 1))
+  done
+  /usr/bin/cp -p -- "$src" "$dest" || die "cannot back up $src"
+  msg "backed up $src to $dest"
+}
+
+# Install a plugin-owned file. Identical -> refresh the ownership record.
+# Different but matching the PREVIOUS recorded install -> upgrade (backup first).
+# Different in any other way (local edit / unrelated file) -> KEEP unless
+# --force; this is the ownership check that runs before any write.
+install_owned_file() {
+  local src="$1" dest="$2" mode="$3" label="$4" owned cur
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    [ -f "$dest" ] && [ ! -L "$dest" ] || die "refusing non-regular $label target: $dest"
+    if /usr/bin/cmp -s "$src" "$dest"; then
+      msg "$label already up to date: $dest"
+      state_set "$dest" || die "cannot record ownership of $dest"
+      return 0
+    fi
+    if [ "$FORCE" != "1" ]; then
+      owned="$(owned_hash_for "$dest")"
+      cur="$(file_hash "$dest" || true)"
+      if { [ -z "$owned" ] || [ "$owned" != "$cur" ]; } && ! is_known_previous_install "$dest"; then
+        msg "keeping modified or unrelated $label (not overwritten): $dest"
+        msg "  re-run with --force to replace it (a backup is written first)"
+        return 0
+      fi
+    fi
+    backup_existing "$dest"
+  fi
+  /usr/bin/install -m"$mode" -- "$src" "$dest" || die "copy to $dest failed"
+  /usr/bin/cmp -s "$src" "$dest" || die "copy to $dest failed to verify"
+  state_set "$dest" || die "cannot record ownership of $dest"
+  msg "$label installed: $dest"
+}
+
+# Remove a plugin-owned file only when its content still matches the shipped
+# file or the hash recorded for the previous install. Modified/unrelated files
+# survive unless --force (backup first).
+remove_owned_file() {
+  local src="$1" dest="$2" label="$3" cur src_hash owned
+  if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+    return 0
+  fi
+  if [ -L "$dest" ] || [ ! -f "$dest" ]; then
+    msg "keeping non-regular $label (not removed): $dest"
+    return 0
+  fi
+  cur="$(file_hash "$dest" || true)"
+  src_hash="$(file_hash "$src" || true)"
+  owned="$(owned_hash_for "$dest")"
+  if [ -z "$cur" ]; then
+    msg "keeping unreadable $label (not removed): $dest"
+    return 0
+  fi
+  # OWNERSHIP + CONTENT CHECK BEFORE DELETE: only our unmodified file goes
+  # (current shipped content, the hash this install recorded, or a known
+  # previous release). A local edit matches none of them and is kept.
+  if [ "$cur" = "$src_hash" ] || { [ -n "$owned" ] && [ "$cur" = "$owned" ]; } \
+     || is_known_previous_install "$dest"; then
+    /usr/bin/rm -f -- "$dest"
+    state_drop "$dest"
+    msg "$label removed: $dest"
+  elif [ "$FORCE" = "1" ]; then
+    backup_existing "$dest"
+    /usr/bin/rm -f -- "$dest"
+    state_drop "$dest"
+    msg "$label removed (forced): $dest"
+  else
+    msg "keeping modified or unrelated $label (not removed): $dest"
+    msg "  re-run with --force to remove it (a backup is written first)"
+  fi
 }
 
 # Append fixed lines to a config. Refuses symlinks at OPEN time (O_NOFOLLOW
@@ -95,14 +272,15 @@ do_install() {
   for f in "$HYPR_LUA" "$BIND_LUA"; do
     [ -f "$f" ] || die "missing config (nothing written): $f"
   done
-  for f in "$BIN_DST" "$RULES_DST" "$HYPR_LUA" "$BIND_LUA" "$HYPR_LUA.bak" "$BIND_LUA.bak"; do
+  for f in "$BIN_DST" "$RULES_DST" "$HYPR_LUA" "$BIND_LUA" "$HYPR_LUA.bak" "$BIND_LUA.bak" "$STATE_FILE"; do
     refuse_link "$f"
   done
+  [ ! -L "$STATE_DIR" ] || die "refusing to use symlinked state dir: $STATE_DIR"
   /usr/bin/mkdir -p "$HOME_DIR/.local/bin" "$HOME_DIR/.config/hypr"
-  /usr/bin/install -m755 "$REPO_DIR/bitwarden-dropdown" "$BIN_DST"
-  /usr/bin/cmp -s "$REPO_DIR/bitwarden-dropdown" "$BIN_DST" || die "copy to $BIN_DST failed to verify"
-  /usr/bin/install -m644 "$REPO_DIR/hypr/bitwarden.lua" "$RULES_DST"
-  /usr/bin/cmp -s "$REPO_DIR/hypr/bitwarden.lua" "$RULES_DST" || die "copy to $RULES_DST failed to verify"
+  # Ownership-checked writes: keep a locally modified/unrelated helper or rule
+  # file unless --force confirms replacing it (a backup is written first).
+  install_owned_file "$REPO_DIR/bitwarden-dropdown" "$BIN_DST" 755 "toggle helper"
+  install_owned_file "$REPO_DIR/hypr/bitwarden.lua" "$RULES_DST" 644 "window rule"
   # Backups before the first append (only if no .bak exists yet); the .bak
   # destination symlink was already refused above.
   [ -e "$HYPR_LUA.bak" ] || /usr/bin/cp -p "$HYPR_LUA" "$HYPR_LUA.bak"
@@ -219,15 +397,26 @@ hook_exact = {
 print("keybind block removed:", drop_block(bind_path))
 print("hook lines removed:", rewrite(hook_path, lambda ln: ln.strip() not in hook_exact))
 PYEOF
-  # Only delete the binary + rule AFTER the configs validated/rewrote cleanly.
-  /usr/bin/rm -f "$BIN_DST" "$RULES_DST"
+  # Only delete files the plugin still owns AFTER the configs validated and
+  # rewrote cleanly. Modified/unrelated files are kept and reported.
+  remove_owned_file "$REPO_DIR/bitwarden-dropdown" "$BIN_DST" "toggle helper"
+  remove_owned_file "$REPO_DIR/hypr/bitwarden.lua" "$RULES_DST" "window rule"
   "$TIMEOUT_BIN" -k 1 5 "$HYPRCTL" reload >/dev/null 2>&1 \
     || msg "warning: hyprctl reload failed (Hyprland unreachable?) - reload manually"
   msg "Uninstalled."
 }
 
-case "${1:-install}" in
+CMD=install
+for _arg in "$@"; do
+  case "$_arg" in
+    install|uninstall) CMD="$_arg" ;;
+    --force) FORCE=1 ;;
+    *) die "usage: install.sh [install|uninstall] [--force]" ;;
+  esac
+done
+
+case "$CMD" in
   install) do_install ;;
   uninstall) do_uninstall ;;
-  *) die "usage: install.sh [install|uninstall]" ;;
+  *) die "usage: install.sh [install|uninstall] [--force]" ;;
 esac
