@@ -219,6 +219,19 @@ class TestUninstallPreservesModified(InstallCase):
         self.assertEqual(_rf(self.bin), local)
         self.assertIn("keeping modified or unrelated toggle helper", proc.stdout)
 
+    def test_uninstall_without_state_keeps_content_only_files(self):
+        """(item 5) Content alone is not ownership proof: no state record -> keep
+        even a byte-identical shipped file (state it in the README)."""
+        os.makedirs(os.path.dirname(self.bin))
+        _wf(self.bin, _rf(REPO_HELPER))
+        _wf(self.rules, _rf(REPO_RULES))
+
+        proc = self.uninstall()
+        self.assertTrue(os.path.exists(self.bin), "deleted on content alone")
+        self.assertTrue(os.path.exists(self.rules), "deleted on content alone")
+        self.assertIn("keeping modified or unrelated toggle helper", proc.stdout)
+        self.assertIn("keeping modified or unrelated window rule", proc.stdout)
+
 
 class TestForce(InstallCase):
     def test_b4_force_overwrites_modified_helper_with_backup(self):
@@ -254,6 +267,38 @@ class TestForce(InstallCase):
         proc = self.run_install("--force", "install")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(_rf(self.bin), _rf(REPO_HELPER))
+
+    def test_force_backup_does_not_follow_a_planted_symlink(self):
+        """(item 4) A pre-planted .bak symlink must not redirect the backup."""
+        self.install()
+        local = _rf(self.bin) + "\n# LOCAL\n"
+        _wf(self.bin, local)
+        victim = os.path.join(self.home, "victim.txt")
+        _wf(victim, "VICTIM\n")
+        os.symlink(victim, self.bin + ".bak")
+
+        proc = self.run_install("install", "--force")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(_rf(victim), "VICTIM\n", "backup wrote through planted symlink")
+        self.assertEqual(_rf(self.bin), _rf(REPO_HELPER))
+        self.assertEqual(_rf(self.bin + ".bak.1"), local)
+
+
+class TestHomeValidation(InstallCase):
+    def test_relative_home_is_refused(self):
+        env = {"HOME": "relative/home", "PATH": "/usr/bin", "LANG": "C"}
+        proc = subprocess.run(["/usr/bin/bash", INSTALL, "install"],
+                              capture_output=True, text=True, env=env, timeout=60)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("HOME must be an absolute path", proc.stderr)
+
+    def test_symlinked_local_directory_is_refused(self):
+        target = os.path.join(self.home, "real-local")
+        os.makedirs(target)
+        os.symlink(target, os.path.join(self.home, ".local"))
+        proc = self.run_install("install")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("refusing symlinked directory", proc.stderr)
 
 
 if __name__ == "__main__":

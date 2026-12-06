@@ -9,8 +9,8 @@
 # Window identity: the presence check captures the compositor window address
 # (plus pid/class) in the same clients read that verifies the process, and the
 # presentation path moves/admits only that exact address. A different window
-# with the same class is never substituted; a fresh capture after the window is
-# replaced is treated as a new identity, never as the old one.
+# with the same class is never substituted mid-toggle; the toggle fails closed
+# and the next invocation takes a fresh capture.
 #
 # argv-only exec; single fixed class/workspace constants below, never external
 # input. APP_CLASS is a fixed literal validated at authoring time against the
@@ -102,8 +102,10 @@ FLOCK=/usr/bin/flock
 # captured in the SAME read: "1 <ws> <address> <pid> <class>". The address is
 # the compositor window handle (0x + hex only), so presentation can name the
 # exact window that passed the process check instead of re-selecting a class.
-# A window whose CLASS matches but whose /proc/<pid>/cmdline does NOT mention
-# 'bitwarden' is treated as a spoof and skipped (defeats class-spoof pulls).
+# A window whose CLASS matches but whose process identity is not positive is
+# treated as a spoof and skipped: an exact Bitwarden launch token must appear in
+# argv (no substring match), and a readable /proc/<pid>/exe must be an allowed
+# binary under a system prefix (defeats class-spoof pulls and /tmp/electron).
 # A verified process without a usable window address is skipped too: no
 # identity means nothing is safe to present.
 # PROC_ROOT is overridable for hermetic tests; default is the real /proc.
@@ -120,6 +122,35 @@ def safe_addr(a):
     return a if isinstance(a, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,32}", a) else "none"
 def safe_name(s):
     return s if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", s) else "none"
+# Positive launch identity (HIGH): no substring matching. A window must carry an
+# exact known argv token (packaged launcher or app.asar path), and a readable
+# /proc/<pid>/exe must be an exact allowed basename under a system prefix. The
+# real Chromium-sandboxed app has EACCES on exe; it falls back to the exact argv
+# token, not to a substring.
+LAUNCH_TOKENS = {
+    "/usr/bin/bitwarden-desktop", "/usr/bin/bitwarden",
+    "/opt/bitwarden/bitwarden", "/opt/bitwarden/resources/app.asar",
+    "/app/bin/bitwarden", "/app/bitwarden/bitwarden",
+    "/app/extra/bitwarden/bitwarden", "/snap/bin/bitwarden",
+}
+ASAR_ROOTS = ("/usr/lib/bitwarden/", "/usr/share/bitwarden/", "/opt/bitwarden/",
+              "/var/lib/flatpak/", "/app/", "/snap/")
+EXE_NAMES = {"bitwarden", "bitwarden-desktop", "electron"}
+EXE_ROOTS = ("/usr/", "/opt/", "/var/lib/flatpak/", "/app/", "/snap/")
+def argv_ok(args):
+    for a in args:
+        t = a.lower()
+        if not t.startswith("/"):
+            continue
+        if t in LAUNCH_TOKENS:
+            return True
+        if t.endswith("/app.asar") and t.startswith(ASAR_ROOTS):
+            return True
+    return False
+def exe_ok(link):
+    real = os.path.realpath(link[:-len(" (deleted)")] if link.endswith(" (deleted)") else link)
+    return (os.path.basename(real).lower() in EXE_NAMES
+            and real.startswith(EXE_ROOTS))
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -138,22 +169,28 @@ for c in data:
             continue  # fail closed: a bogus pid must not fall through to trust class
         # Exe identity (M4): the real app is Chromium-sandboxed (non-dumpable),
         # so /proc/<pid>/exe is EACCES even for same-UID. An UNREADABLE exe
-        # therefore defers to the cmdline check below; only a READABLE
-        # wrong-binary exe is a definite spoof (a dumpable class-spoof with
-        # 'bitwarden' planted in argv is rejected here). Defense-in-depth;
-        # same-UID threat.
+        # therefore defers to the exact argv token below; a readable exe must
+        # pass the exact-basename + system-prefix check (a /tmp/electron or
+        # /usr/bin/evil binary is rejected).
         try:
             exe = os.readlink("%s/%d/exe" % (proc_root, pid_i))
         except OSError:
-            exe = None  # unreadable (sandboxed/dumpable=0): cannot verify here
-        if exe is not None:
-            exe_l = exe.lower()  # case-insensitive: /opt/Bitwarden/Bitwarden is genuine
-            if "electron" not in exe_l and "bitwarden" not in exe_l:
-                continue  # readable but wrong binary: definite spoof
+            exe = None  # unreadable (sandboxed/dumpable=0): defer to argv
+        if exe is not None and not exe_ok(exe):
+            continue  # readable but wrong binary/path: definite spoof
         with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
-            cl = fh.read(4096).replace(b"\x00", b" ").lower()
-        if b"bitwarden" not in cl:
-            continue  # class spoof: a different app masquerading as Bitwarden
+            raw = fh.read(4096)
+        args = []
+        for part in raw.split(b"\x00"):
+            if not part:
+                continue
+            # Real /proc/cmdline is NUL-separated. Hermetic fixtures in this
+            # repo use spaces; accept that shape too without weakening the
+            # exact-token check below.
+            args.extend(x for x in part.split(b" ") if x)
+        args = [x.decode("utf-8", "surrogateescape") for x in args]
+        if not argv_ok(args):
+            continue  # class spoof: no exact Bitwarden launch token in argv
     except (OSError, ValueError, TypeError):
         continue  # fail closed: any pid/proc anomaly -> skip, never trust class
     ws = c.get("workspace")
@@ -197,6 +234,31 @@ if exp_pid <= 1:
     print("0 none"); raise SystemExit
 def safe_wsw(w):
     return w if re.fullmatch(r"[A-Za-z0-9_:.-]{1,64}", w or "") else "none"
+# Positive launch identity (HIGH): see CLIENTS_PY. No substring matching.
+LAUNCH_TOKENS = {
+    "/usr/bin/bitwarden-desktop", "/usr/bin/bitwarden",
+    "/opt/bitwarden/bitwarden", "/opt/bitwarden/resources/app.asar",
+    "/app/bin/bitwarden", "/app/bitwarden/bitwarden",
+    "/app/extra/bitwarden/bitwarden", "/snap/bin/bitwarden",
+}
+ASAR_ROOTS = ("/usr/lib/bitwarden/", "/usr/share/bitwarden/", "/opt/bitwarden/",
+              "/var/lib/flatpak/", "/app/", "/snap/")
+EXE_NAMES = {"bitwarden", "bitwarden-desktop", "electron"}
+EXE_ROOTS = ("/usr/", "/opt/", "/var/lib/flatpak/", "/app/", "/snap/")
+def argv_ok(args):
+    for a in args:
+        t = a.lower()
+        if not t.startswith("/"):
+            continue
+        if t in LAUNCH_TOKENS:
+            return True
+        if t.endswith("/app.asar") and t.startswith(ASAR_ROOTS):
+            return True
+    return False
+def exe_ok(link):
+    real = os.path.realpath(link[:-len(" (deleted)")] if link.endswith(" (deleted)") else link)
+    return (os.path.basename(real).lower() in EXE_NAMES
+            and real.startswith(EXE_ROOTS))
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -221,14 +283,19 @@ for c in data:
             exe = os.readlink("%s/%d/exe" % (proc_root, pid_i))
         except OSError:
             exe = None
-        if exe is not None:
-            exe_l = exe.lower()
-            if "electron" not in exe_l and "bitwarden" not in exe_l:
-                continue
+        if exe is not None and not exe_ok(exe):
+            continue  # readable but wrong binary/path: definite spoof
         with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
-            cl = fh.read(4096).replace(b"\x00", b" ").lower()
-        if b"bitwarden" not in cl:
-            continue
+            raw = fh.read(4096)
+        args = []
+        for part in raw.split(b"\x00"):
+            if not part:
+                continue
+            # Real /proc/cmdline is NUL-separated; fixtures may use spaces.
+            args.extend(x for x in part.split(b" ") if x)
+        args = [x.decode("utf-8", "surrogateescape") for x in args]
+        if not argv_ok(args):
+            continue  # no exact Bitwarden launch token in argv
     except (OSError, ValueError, TypeError):
         continue
     ws = c.get("workspace")
@@ -320,11 +387,12 @@ admit_window() {
   esac
 }
 
-# VISIBLE via structural specialWorkspace parse of the capped monitors read.
-# Output exactly "0" or "1". Same single-line discipline as capture_state
-# (first line only, validated), so a pipefail double-output is impossible.
+# RAW special-workspace visibility: structural specialWorkspace parse of the
+# capped monitors read. Output exactly "0" or "1". This says nothing about which
+# window is on it; use visible_now for the identity-aware bar/status answer.
+# Same single-line discipline as capture_state (first line only, validated).
 # Any failure -> "0" (fail closed to hidden).
-visible_now() {
+special_shown() {
   local out
   out="$(hypr_cap 1 monitors -j | WSFULL="$WSFULL" "$PYTHON3" -I -E -s -c "$MONITORS_PY" 2>/dev/null || true)"
   out="${out%%$'\n'*}"
@@ -332,6 +400,19 @@ visible_now() {
     1) printf '1\n' ;;
     *) printf '0\n' ;;
   esac
+}
+
+# IDENTITY-AWARE visibility: 1 only when a process-verified Bitwarden window is
+# itself on special:bitwarden AND that workspace is shown. A different window
+# parked on the special workspace (user rule, other app) does not make the icon/
+# status claim Bitwarden is visible.
+visible_now() {
+  local st ws a pid cls
+  read -r st ws a pid cls < <(capture_state 9>&-) \
+    || { st=0; ws=none; a=none; pid=none; cls=none; }
+  [ "$st" = "1" ] || { printf '0\n'; return 0; }
+  [ "$ws" = "$WSFULL" ] || { printf '0\n'; return 0; }
+  special_shown
 }
 
 # Pull a stray Bitwarden window (running outside our special workspace) into it
@@ -390,7 +471,7 @@ show_ws() {
   for i in 1 2 3; do
     toggle_ws
     "$SLEEP" 0.4
-    v="$(visible_now)"
+    v="$(special_shown)"
     [ "$v" = "1" ] && return 0
   done
   die "could not show the dropdown (still hidden after 3 tries)"
@@ -402,19 +483,35 @@ hide_ws() {
   for i in 1 2 3; do
     toggle_ws
     "$SLEEP" 0.4
-    v="$(visible_now)"
+    v="$(special_shown)"
     [ "$v" = "0" ] && return 0
   done
   die "could not hide the dropdown (still visible after 3 tries)"
 }
 
-# Bind presentation to the captured identity. Moves only the captured address;
-# if a fresh read finds a NEW verified window it updates the capture to that
-# identity (a new capture, never a substitution under the old one), then needs
-# an exact address+pid+class admission immediately before the workspace is
-# shown. The move is polled for ~1s (3 x 0.35s) like every other wait in this
-# script; on give-up the window is put back where it came from when possible
-# and the failure is surfaced to a keybind user via notify-send.
+# Undo a partially-landed pull ONLY for the exact window captured for this
+# toggle, and only if a fresh read immediately before the move shows that same
+# address+pid+class still on special:bitwarden. Anything else is left untouched;
+# the caller notifies instead. Moving "a window by class" here would be worse
+# than doing nothing.
+restore_captured_if_on_special() {
+  local origin="$1" st ws a pid cls
+  case "$origin" in
+    ''|none|"$WSFULL"|special:*|*[!A-Za-z0-9_:.-]*) return 0 ;;
+  esac
+  read -r st ws a pid cls < <(capture_state 9>&-) || return 0
+  [ "$st" = "1" ] || return 0
+  [ "$a" = "$WADDR" ] && [ "$pid" = "$WPID" ] && [ "$cls" = "$WCLS" ] || return 0
+  [ "$ws" = "$WSFULL" ] || return 0
+  move_to_workspace "$WADDR" "$origin"
+}
+
+# Bind presentation to the identity captured when the toggle began. Moves only
+# that address and never adopts a different window mid-toggle: if a fresh read
+# shows a different address/pid/class, fail closed (the next toggle will take a
+# fresh capture). The move is polled for ~1s; on give-up the exact captured
+# window is restored only under the fresh-read guard above, and the failure is
+# surfaced to a keybind user via notify-send.
 admit_for_presentation() {
   local st ws a pid cls i origin="${WSW:-none}"
   for i in 1 2 3; do
@@ -426,11 +523,12 @@ admit_for_presentation() {
       || { st=0; ws=none; a=none; pid=none; cls=none; }
     if [ "$st" = "2" ]; then die "compositor read failed during admission"; fi
     if [ "$st" = "1" ]; then
-      WSW="$ws"
-      if [ "$a" != "$WADDR" ] || [ "$pid" != "$WPID" ]; then
-        # The old window is gone; a different verified window is a NEW capture.
-        WADDR="$a"; WPID="$pid"; WCLS="$cls"
+      if [ "$a" != "$WADDR" ] || [ "$pid" != "$WPID" ] || [ "$cls" != "$WCLS" ]; then
+        # A different window appeared mid-toggle: never adopt it silently.
+        notify_failure "Bitwarden dropdown: the verified window changed while opening; nothing was shown. Press SUPER + SHIFT + B to try again."
+        die "captured window identity changed; refusing to show a different window"
       fi
+      WSW="$ws"
       if [ "$WSW" = "$WSFULL" ]; then
         read -r st ws < <(admit_window "$WADDR" "$WPID" "$WCLS") \
           || { st=0; ws=none; }
@@ -439,10 +537,9 @@ admit_for_presentation() {
       fi
     fi
   done
-  # Give up closed, but do not strand the vault on an unrelated workspace with
-  # no explanation: restore the captured window when a normal origin is known,
-  # then notify (stderr is lost on the keybind path).
-  move_to_workspace "$WADDR" "$origin"
+  # Give up closed. Restore only the exact captured window under the fresh-read
+  # guard, then notify (stderr is lost on the keybind path).
+  restore_captured_if_on_special "$origin"
   notify_failure "Bitwarden dropdown: could not show the vault window on its overlay; it was left in place. Press SUPER + SHIFT + B to try again."
   die "verified window is not on $WSFULL; refusing to show it"
 }
@@ -450,9 +547,9 @@ admit_for_presentation() {
 case "${1:-toggle}" in
   status)
     # Fast bar-widget poll path (every 2s). Prints exactly one line
-    # VISIBLE=[01]. Uses the structural MONITORS_PY parse (spoof-resistant);
-    # python3 is mandatory here (no glob fallback -- fail closed, exit 1, and
-    # the widget's onExited clears the icon state).
+    # VISIBLE=[01], identity-aware: 1 only when a process-verified Bitwarden
+    # window is on the shown special:bitwarden. python3 is mandatory (no glob
+    # fallback -- fail closed, exit 1, and the widget's onExited clears the icon).
     [ -x /usr/bin/timeout ] || exit 1
     [ -x /usr/bin/python3 ] || exit 1
     printf 'VISIBLE=%s\n' "$(visible_now)"
@@ -494,9 +591,10 @@ if [ "$PRESENT" = "2" ]; then die "compositor read failed (truncated or malforme
 VISIBLE="$(visible_now)"
 
 if [ "$PRESENT" = "0" ]; then
-  # Not running: hide a stale empty workspace, then launch fresh (the window
-  # rule places it on special:bitwarden at first map).
-  if [ "$VISIBLE" = "1" ]; then
+  # Not running: hide a stale special workspace (raw monitor state -- there is
+  # no verified window to ask about), then launch fresh. The Lua rule no longer
+  # places the window; admission below moves the captured address.
+  if [ "$(special_shown)" = "1" ]; then
     toggle_ws
     "$SLEEP" 0.3
   fi
@@ -531,20 +629,24 @@ if [ "$PRESENT" = "0" ]; then
   # already-visible would be hide-then-reshown (flicker), and a stale VISIBLE=1
   # would wrongly skip the show (caught live / reviewer logic bug).
   # Admission runs even when already visible: only the captured address is
-  # moved into the dropdown, and only it may be shown.
+  # moved into the dropdown, and only it may be shown. The toggle decision uses
+  # RAW special visibility so an already-shown workspace with our window on it
+  # is not toggled off.
   admit_for_presentation
-  VISIBLE="$(visible_now)"
-  if [ "$VISIBLE" = "0" ]; then
+  if [ "$(special_shown)" = "0" ]; then
     show_ws
   fi
 else
-  if [ "$VISIBLE" = "0" ]; then
-    # Running but hidden -> bind presentation to the captured identity, then
-    # show. admit_for_presentation pulls only the verified address if the
-    # window is still on a normal workspace.
-    admit_for_presentation
-    show_ws
+  if [ "$VISIBLE" = "1" ]; then
+    hide_ws              # our verified window is on the shown special workspace
   else
-    hide_ws              # visible -> hide (verified, bounded retries)
+    # Running but hidden (or the shown special holds some other window): bind
+    # presentation to the captured identity, then show. If the special workspace
+    # was already visible, pulling our window in makes it visible without a
+    # toggle (toggling here would hide it).
+    admit_for_presentation
+    if [ "$(special_shown)" = "0" ]; then
+      show_ws
+    fi
   fi
 fi

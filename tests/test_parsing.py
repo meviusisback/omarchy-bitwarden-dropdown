@@ -227,6 +227,24 @@ class TestClientMatch(unittest.TestCase):
             out, _ = run_clients([client(pid=7777)], proc_root=root)
         self.assertEqual(out, "0 none")
 
+    def test_tmp_electron_exe_is_rejected(self):
+        """HIGH: a readable exe outside the system prefixes is not Bitwarden,
+        even when its basename is 'electron' and argv has the real app.asar."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7100,
+                              b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00",
+                              exe="/tmp/electron")
+            out, _ = run_clients([client(pid=7100)], proc_root=root)
+        self.assertEqual(out, "0 none")
+
+    def test_argv_substring_spoof_is_rejected(self):
+        """HIGH: an unreadable exe + argv merely containing '--bitwarden' is not
+        a positive launch identity (old substring check accepted it)."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7101, b"differentapp --bitwarden\x00", exe=None)
+            out, _ = run_clients([client(pid=7101)], proc_root=root)
+        self.assertEqual(out, "0 none")
+
     def test_sandboxed_unreadable_exe_matches(self):
         """M4 must NOT reject the real app: its Chromium-sandboxed /proc/<pid>/exe
         is EACCES (no exe symlink in the fixture), so identity defers to cmdline."""
@@ -358,6 +376,24 @@ class TestWindowIdentity(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out, "2 err")
 
+    def test_admission_rejects_tmp_electron_exe(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7100,
+                              b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00",
+                              exe="/tmp/electron")
+            out, _ = run_admit([client(pid=7100, address="0xabc123")],
+                               addr="0xabc123", pid=7100, proc_root=root,
+                               cls="Bitwarden")
+        self.assertEqual(out, "0 none")
+
+    def test_admission_rejects_argv_substring_spoof(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7101, b"differentapp --bitwarden\x00", exe=None)
+            out, _ = run_admit([client(pid=7101, address="0xabc123")],
+                               addr="0xabc123", pid=7101, proc_root=root,
+                               cls="Bitwarden")
+        self.assertEqual(out, "0 none")
+
     def test_admission_rejects_non_hex_address_argument(self):
         with tempfile.TemporaryDirectory() as root:
             make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
@@ -381,15 +417,18 @@ class TestWindowIdentity(unittest.TestCase):
 
 
 class TestPresentationRetry(unittest.TestCase):
-    """The move into the dropdown is polled, and a failed move is surfaced +
-    rolled back instead of silently stranding the vault window."""
+    """The move into the dropdown is polled, and a failed move is surfaced; the
+    restore path only touches the exact captured window after a fresh read."""
 
     def _extract(self):
         with open(SCRIPT, "r", encoding="utf-8") as h:
             src = h.read()
-        m = re.search(r"\nadmit_for_presentation\(\) \{.*?\n\}\n", src, re.DOTALL)
-        assert m is not None, "admit_for_presentation not found"
-        return m.group(0)
+        parts = []
+        for name in ("restore_captured_if_on_special", "admit_for_presentation"):
+            m = re.search(r"\n%s\(\) \{.*?\n\}\n" % name, src, re.DOTALL)
+            assert m is not None, "%s not found" % name
+            parts.append(m.group(0))
+        return "\n".join(parts)
 
     def _run(self, capture_body, admit_body):
         with tempfile.TemporaryDirectory() as td:
@@ -427,17 +466,42 @@ admit_for_presentation
             marks = _rf(mark) if os.path.exists(mark) else ""
         return proc, marks
 
-    def test_give_up_polls_then_restores_and_notifies(self):
+    def test_give_up_restores_only_the_captured_window_still_on_special(self):
+        """Give-up branch 1: exact captured identity re-read on the special
+        workspace -> it is moved back."""
         proc, marks = self._run(
-            'echo "1 1 0xabc123 4242 Bitwarden"',
+            'echo "1 special:bitwarden 0xabc123 4242 Bitwarden"',
             'echo "0 none"',
         )
         self.assertEqual(proc.returncode, 42)          # died closed after retries
         self.assertGreaterEqual(marks.count("cap"), 3)  # ~1s poll, not one shot
-        self.assertGreaterEqual(marks.count("pull"), 3)
         self.assertIn("restore:0xabc123:1", marks)      # moved back to its origin
         self.assertIn("notify:", marks)                 # keybind user can see it
         self.assertIn("refusing to show it", proc.stderr)
+
+    def test_give_up_does_not_move_a_window_that_is_not_on_special(self):
+        """Give-up branch 2: the fresh read says the window is elsewhere -> it is
+        left untouched and only the notification fires."""
+        proc, marks = self._run(
+            'echo "1 1 0xabc123 4242 Bitwarden"',
+            'echo "0 none"',
+        )
+        self.assertEqual(proc.returncode, 42)
+        self.assertGreaterEqual(marks.count("pull"), 3)
+        self.assertNotIn("restore:", marks, "a window not on special must not be moved")
+        self.assertIn("notify:", marks)
+
+    def test_different_window_mid_toggle_is_not_adopted(self):
+        """Security follow-up: a new address/pid after the initiating capture is
+        never silently adopted; fail closed and touch nothing."""
+        proc, marks = self._run(
+            'echo "1 special:bitwarden 0xfeed 6001 Bitwarden"',
+            'echo "1 special:bitwarden"',
+        )
+        self.assertEqual(proc.returncode, 42)
+        self.assertIn("notify:", marks)
+        self.assertIn("identity changed", proc.stderr)
+        self.assertNotIn("restore:", marks, "must not move a different window")
 
     def test_move_that_lands_on_retry_is_accepted(self):
         proc, marks = self._run(
@@ -449,6 +513,46 @@ admit_for_presentation
         self.assertIn("cap", marks)
         self.assertNotIn("restore:", marks)
         self.assertNotIn("notify:", marks)
+
+
+class TestIdentityVisibility(unittest.TestCase):
+    """status/icon must not report VISIBLE=1 for a different window parked on
+    special:bitwarden."""
+
+    def _run(self, capture_line, shown):
+        with open(SCRIPT, "r", encoding="utf-8") as h:
+            src = h.read()
+        m = re.search(r"\nvisible_now\(\) \{.*?\n\}\n", src, re.DOTALL)
+        assert m is not None, "visible_now not found"
+        with tempfile.TemporaryDirectory() as td:
+            script = os.path.join(td, "case.sh")
+            body = f"""#!/usr/bin/bash
+set -u
+WSFULL=special:bitwarden
+capture_state() {{ echo "{capture_line}"; }}
+special_shown() {{ echo "{shown}"; }}
+{m.group(0)}
+visible_now
+"""
+            _wf(script, body)
+            proc = subprocess.run(["/usr/bin/bash", script], capture_output=True,
+                                  text=True, timeout=15)
+        return proc.stdout.strip()
+
+    def test_verified_window_on_shown_special_is_visible(self):
+        self.assertEqual(self._run(
+            "1 special:bitwarden 0xabc123 4242 Bitwarden", "1"), "1")
+
+    def test_verified_window_elsewhere_is_not_visible(self):
+        self.assertEqual(self._run(
+            "1 1 0xabc123 4242 Bitwarden", "1"), "0")
+
+    def test_no_verified_window_is_not_visible(self):
+        self.assertEqual(self._run("0 none none none none", "1"), "0")
+
+    def test_hidden_special_is_not_visible(self):
+        self.assertEqual(self._run(
+            "1 special:bitwarden 0xabc123 4242 Bitwarden", "0"), "0")
 
 
 class TestHostileFixtures(unittest.TestCase):

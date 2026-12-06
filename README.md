@@ -49,19 +49,22 @@ cd ~/.config/omarchy/plugins/meviusisback.bitwarden
 `install.sh` is idempotent (marked blocks, never duplicated) and touches only
 the files it owns:
 
-1. copies `bitwarden-dropdown` to `~/.local/bin/` (mode 755, verified with `cmp`)
+1. copies `bitwarden-dropdown` to `~/.local/bin/` (mode 755, verified through the
+   same O_NOFOLLOW descriptor used to hash it)
 2. copies `hypr/bitwarden.lua` to `~/.config/hypr/`
 3. adds the load hook to `~/.config/hypr/hyprland.lua`
 4. adds the `SUPER + SHIFT + B` keybind to `~/.config/hypr/bindings.lua`
 5. `hyprctl reload` + `hyprctl configerrors` check, and a warning when the keybind block is not exactly one bind
 
-The helper and rule files are ownership-checked: a file that differs from both
-the shipped version and the hash recorded by the previous install (a local
-customization, or an unrelated file) is **kept** and reported instead of being
-overwritten. `./install.sh install --force` (and `uninstall --force`) is the
-explicit confirmation to replace/remove it; the replaced file is backed up as
-`*.bak`, `*.bak.1`, ... first. Uninstall removes only helper/rule files that are
-still unmodified plugin-owned files.
+The helper and rule files are ownership-checked: a file that differs from the
+shipped version, the hash recorded by this install and the known release hashes
+(a local customization, or an unrelated file) is **kept** and reported instead
+of being overwritten. `./install.sh install --force` (and `uninstall --force`)
+is the explicit confirmation to replace/remove it; the replaced file is backed
+up as `*.bak`, `*.bak.1`, ... first. Uninstall requires the matching recorded
+install hash: a file is **not** deleted just because its content happens to
+equal a shipped release (no state record = not enough proof), and a locally
+modified file is kept and reported.
 
 Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
 
@@ -104,24 +107,30 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
   (`/usr/bin/bitwarden-desktop`, pacman). The presence read also captures the
   verified window's compositor address and pid; the script moves only that
   address to `special:bitwarden` and re-checks its identity immediately before
-  showing (a replaced window is a new capture, never a silent substitution).
-  It uses the Hyprland 0.56 Lua dispatcher syntax
-  (`hl.dsp.workspace.toggle_special`); the legacy
+  showing. A different address/pid/class mid-toggle is refused (the next toggle
+  takes a fresh capture), never silently substituted. It uses the Hyprland
+  0.56 Lua dispatcher syntax (`hl.dsp.workspace.toggle_special`); the legacy
   `togglespecialworkspace` fails silently on this build.
 - Security: the plugin **never reads** the Bitwarden vault, passwords or
   config — it asks the compositor for window state (`hyprctl`, capped output
   4 MB, deadline `timeout -k`) and checks the owning pid's `/proc/<pid>/exe`
-  and `/proc/<pid>/cmdline` to confirm the window really is Bitwarden. The
-  toggle runs under `env -i` with an explicit allowlist (converged for every
-  invocation path, including the keybind), absolute binaries, `python3 -I -E
-  -s`. Whether the window is *there* (`PRESENT`) is decided on `class`
-  (case-insensitive) plus a `/proc/<pid>/cmdline` substring check for
-  `bitwarden`, with an `/proc/<pid>/exe` check when that link is readable — an
-  unreadable exe defers to the cmdline test rather than failing closed.
-  `VISIBLE` is decided separately and structurally from `specialWorkspace.name`
-  (defends against rename-spoof). Moving/showing uses the captured window
-  address + pid, not a class lookup. `flock` gives single-flight on the toggle
-  (the keybind runs outside the QML process).
+  and `/proc/<pid>/cmdline` to confirm the window really is Bitwarden. Identity
+  is positive, not substring-based: an exact known launch token (the packaged
+  launcher or an `app.asar` path) must appear in argv, and a readable
+  `/proc/<pid>/exe` must be an allowed basename under a system prefix; the real
+  Chromium-sandboxed app has an unreadable exe and falls back to the exact argv
+  token. The toggle runs under `env -i` with an explicit allowlist (converged
+  for every invocation path, including the keybind), absolute binaries,
+  `python3 -I -E -s`. `VISIBLE` is raw monitor state plus identity: the
+  bar/status answer is visible only when a process-verified Bitwarden window is
+  on the shown `special:bitwarden` (defends against rename-spoof and keeps a
+  different window parked there from reading as Bitwarden). Moving/showing
+  uses the captured window address + pid, not a class lookup. `flock` gives
+  single-flight on the toggle (the keybind runs outside the QML process).
+  `special:bitwarden` can also contain windows placed there by a user rule, so
+  the overlay itself is **not** proof of what you are seeing; nothing in this
+  plugin moves an unverified window there, and `status`/the hide path only
+  claims the identity they actually re-read.
 
 Tests (stdlib, no network, no live compositor needed — extracts the real Python
 helpers from the script and drives them with JSON fixtures; a handful of tests
@@ -131,13 +140,16 @@ it uses at their fixed absolute paths (an Omarchy/Arch-like host):
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 tests/guard_sweep.py    # deletes each guard in a scratch copy, asserts its named test fails
 ```
 
-Covers class matching, charset-validation of the workspace name, class-spoof
-via /proc, window identity capture/admission (same-class substitution, new
-capture after a window is replaced), structural visibility parsing,
+Covers class matching, positive process identity (exact argv token, `/tmp`
+exe and substring spoof rejection), charset-validation of the workspace name,
+window identity capture/admission (same-class substitution, address-only
+mismatch, mid-toggle change refused), identity-aware visibility parsing,
 rename-spoof and hostile fixtures (garbage, oversized, unicode), plus install
-ownership/preservation and `--force` backup behavior.
+ownership/preservation, state-record loss, HOME/symlink refusal and `--force`
+backup behavior.
 
 ## Removal
 
@@ -148,12 +160,15 @@ omarchy plugin disable meviusisback.bitwarden
 omarchy plugin remove meviusisback.bitwarden
 ```
 
-Removes the plugin-owned script and rule (only while they still match what was
-installed), the hook and the keybind, then `hyprctl reload`. A locally modified
-helper/rule is kept and reported; use `./install.sh uninstall --force` to remove
-it (backed up first). Backups and the single-instance lock in `$XDG_RUNTIME_DIR`
-are left behind; the lock is deliberate — removing it while another toggle
-still holds it would defeat its purpose.
+Removes the plugin-owned script and rule (only while their content still
+matches the install hash recorded at install time), the hook and the keybind,
+then `hyprctl reload`. A locally modified helper/rule is kept and reported; use
+`./install.sh uninstall --force` to remove it (backed up first). Content that
+merely equals a shipped release is not deleted without a matching state record
+— run `install` once to record it, or use `--force`. Backups and the
+single-instance lock in `$XDG_RUNTIME_DIR` are left behind; the lock is
+deliberate — removing it while another toggle still holds it would defeat its
+purpose.
 
 ## License
 
