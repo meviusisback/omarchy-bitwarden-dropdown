@@ -54,7 +54,7 @@ def run_clients(fixture, app="Bitwarden", proc_root=None, identity=False):
     return proc.stdout.strip(), proc.returncode
 
 
-def run_admit(fixture, addr, pid, app="Bitwarden", proc_root=None):
+def run_admit(fixture, addr, pid, app="Bitwarden", proc_root=None, cls=None):
     """Run the ADMIT_PY helper against a fresh clients fixture."""
     env = {
         "APP": app,
@@ -62,6 +62,8 @@ def run_admit(fixture, addr, pid, app="Bitwarden", proc_root=None):
         "EXPECT_ADDR": addr,
         "EXPECT_PID": str(pid),
     }
+    if cls is not None:
+        env["EXPECT_CLASS"] = cls
     if proc_root:
         env["PROC_ROOT"] = proc_root
     proc = subprocess.run(
@@ -297,6 +299,27 @@ class TestWindowIdentity(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out, "0 none")
 
+    def test_a1b_same_pid_different_address_is_not_admitted(self):
+        """The address check has its own failing test: same pid + class, only
+        the compositor handle differs."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            out, rc = run_admit([client(pid=4242, address="0xdead")],
+                                addr="0xabc123", pid=4242, proc_root=root,
+                                cls="Bitwarden")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "0 none")
+
+    def test_a1c_same_identity_different_class_string_is_not_admitted(self):
+        """Class is part of the pairing: an exact class-string mismatch is refused
+        even when APP matches case-insensitively and address/pid line up."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            out, _ = run_admit([client(pid=4242, address="0xabc123", cls="bitwarden")],
+                               addr="0xabc123", pid=4242, proc_root=root,
+                               cls="Bitwarden")
+        self.assertEqual(out, "0 none")
+
     def test_a2_verified_window_is_admitted_with_captured_identity(self):
         """(a2) The exact captured window is admitted and its workspace is what
         presentation uses."""
@@ -354,7 +377,78 @@ class TestWindowIdentity(unittest.TestCase):
         self.assertIn('w.address ==', body)
         self.assertNotIn('w.class', body)
         self.assertIn('pull_into_special "$WADDR"', src)
-        self.assertIn('admit_window "$WADDR" "$WPID"', src)
+        self.assertIn('admit_window "$WADDR" "$WPID" "$WCLS"', src)
+
+
+class TestPresentationRetry(unittest.TestCase):
+    """The move into the dropdown is polled, and a failed move is surfaced +
+    rolled back instead of silently stranding the vault window."""
+
+    def _extract(self):
+        with open(SCRIPT, "r", encoding="utf-8") as h:
+            src = h.read()
+        m = re.search(r"\nadmit_for_presentation\(\) \{.*?\n\}\n", src, re.DOTALL)
+        assert m is not None, "admit_for_presentation not found"
+        return m.group(0)
+
+    def _run(self, capture_body, admit_body):
+        with tempfile.TemporaryDirectory() as td:
+            mark = os.path.join(td, "mark")
+            count = os.path.join(td, "count")
+            script = os.path.join(td, "case.sh")
+            body = f"""#!/usr/bin/bash
+set -u
+WSFULL=special:bitwarden
+WSW=1
+WADDR=0xabc123
+WPID=4242
+WCLS=Bitwarden
+SLEEP=/usr/bin/true
+MARK={mark}
+COUNT={count}
+die() {{ printf 'DIE:%s\\n' "$*" >&2; exit 42; }}
+capture_state() {{
+  echo cap >> "$MARK"
+  n=$(/usr/bin/cat "$COUNT" 2>/dev/null || /usr/bin/echo 0)
+  n=$((n + 1))
+  /usr/bin/echo "$n" > "$COUNT"
+  {capture_body}
+}}
+pull_into_special() {{ echo pull >> "$MARK"; }}
+admit_window() {{ {admit_body}; }}
+move_to_workspace() {{ echo "restore:$1:$2" >> "$MARK"; }}
+notify_failure() {{ echo "notify:$1" >> "$MARK"; }}
+{self._extract()}
+admit_for_presentation
+"""
+            _wf(script, body)
+            proc = subprocess.run(["/usr/bin/bash", script], capture_output=True,
+                                  text=True, timeout=15)
+            marks = _rf(mark) if os.path.exists(mark) else ""
+        return proc, marks
+
+    def test_give_up_polls_then_restores_and_notifies(self):
+        proc, marks = self._run(
+            'echo "1 1 0xabc123 4242 Bitwarden"',
+            'echo "0 none"',
+        )
+        self.assertEqual(proc.returncode, 42)          # died closed after retries
+        self.assertGreaterEqual(marks.count("cap"), 3)  # ~1s poll, not one shot
+        self.assertGreaterEqual(marks.count("pull"), 3)
+        self.assertIn("restore:0xabc123:1", marks)      # moved back to its origin
+        self.assertIn("notify:", marks)                 # keybind user can see it
+        self.assertIn("refusing to show it", proc.stderr)
+
+    def test_move_that_lands_on_retry_is_accepted(self):
+        proc, marks = self._run(
+            'if [ "$n" -ge 2 ]; then echo "1 special:bitwarden 0xabc123 4242 Bitwarden"; '
+            'else echo "1 1 0xabc123 4242 Bitwarden"; fi',
+            'echo "1 special:bitwarden"',
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("cap", marks)
+        self.assertNotIn("restore:", marks)
+        self.assertNotIn("notify:", marks)
 
 
 class TestHostileFixtures(unittest.TestCase):
@@ -592,7 +686,7 @@ class TestFixContract(unittest.TestCase):
             return h.read()
 
     def test_m3_bash_die_on_read_error(self):
-        """M3 bash half: initial PRESENT=2 must die; clients_state maps empty AND
+        """M3 bash half: initial PRESENT=2 must die; capture_state maps empty AND
         '2' to error (never absence) — guards the consumer, not just the helper."""
         src = self._src("bitwarden-dropdown")
         self.assertIn('if [ "$PRESENT" = "2" ]; then die', src)

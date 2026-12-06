@@ -126,7 +126,8 @@ Then place the widget: `omarchy bar put meviusisback.bitwarden --section right`.
 Tests (stdlib, no network, no live compositor needed — extracts the real Python
 helpers from the script and drives them with JSON fixtures; a handful of tests
 execute the script's status verb, which calls the stock `hyprctl`; install tests
-run the real `install.sh` in a temporary HOME):
+run the real `install.sh` in a temporary HOME and therefore need the host tools
+it uses at their fixed absolute paths (an Omarchy/Arch-like host):
 
 ```bash
 python3 -m unittest discover -s tests -v

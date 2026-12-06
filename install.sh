@@ -31,24 +31,23 @@ HYPR_LUA="$HOME_DIR/.config/hypr/hyprland.lua"
 BIND_LUA="$HOME_DIR/.config/hypr/bindings.lua"
 STATE_DIR="$HOME_DIR/.local/state/$MARKER"
 STATE_FILE="$STATE_DIR/installed-files"
-# sha256 of the files shipped by earlier releases (1.0.0-1.0.3). Installs made
-# before the ownership record existed are still plugin-owned when their content
-# matches one of these; a locally edited copy does not match and is kept.
-LEGACY_HELPER_HASHES="
-2bf8f487bf230e4e1fd27efa66f29d8e730ca1466f6422de49b6f0cd07d85bce
+# sha256 of the helper/rule files shipped by previous releases. This is the
+# fallback when the state record is missing (deleted/cleared): a byte-identical
+# copy of a release we shipped is still plugin-owned and may be upgraded.
+# Append the new helper/rule hashes here on every release; a locally edited
+# copy will not match and is kept. v1.0.1-v1.0.3 shipped the same pair; the
+# two 1.0.4 snapshots (reviewed and final) are listed too.
+KNOWN_HELPER_HASHES="
 3652e203c65d54777ee2bf392bfdb6f6fbbbf344066229bf69ef123d09b5d6bb
-5ffd39679b6add9644d0c9bd5801ebb33c61337d5e286b5b1e74acb282fe349d
-9233c5e839250c8ada02dada0b8dc2cf4a5603947f4fba8cf34026d6c350f401
-a50af3d09842ef627879bde747f8129afb5f0185272bd5ed4be11ff9dfdaf783
-bfa2127b5784ae919d4edef3c8ee5cfda53fcedd799ea26270a2d8dfd8494089
-d3e33223648b4cccdae5ec04949af4cbd3041082a90484adbafd95ffbf2c348d"
-LEGACY_RULE_HASHES="
+84bdfca2236116329e3d19d101532fc5f1b561d1203bd765b737401895194ed7
+f1c61a2523e1b18df73311420bca78d374ffc36ed1e96a7bd94e491aafffd539"
+KNOWN_RULE_HASHES="
 1aa5daa54c11ff0c218555a338a18c77e0d99e6eb85b48c5aca2c0f8651217be
-6507c8b65093c0ff5d1daf169b2181c1a1f88777ed5bb93e09082b6f29d57606
-f53600bf763e8005cde82769f4e073c80d50debfcff197da1c5520817413f13a"
+6275456fb8587ed5afaadbe56032cc0f1ff1e7540f75689dc2587162c77e1b7d"
 msg() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 FORCE=0   # set to 1 by --force; explicit confirmation to replace/remove
+HELPER_KEPT=0  # set when an existing foreign helper was kept (not installed)
 
 BIND_BEGIN="-- BEGIN $MARKER"
 BIND_END="-- END $MARKER"
@@ -67,7 +66,8 @@ HOOK_DO="do local path = (os.getenv(\"XDG_CONFIG_HOME\") or os.getenv(\"HOME\") 
 for _t in /usr/bin/hyprctl /usr/bin/sleep /usr/bin/python3 /usr/bin/bash \
           /usr/bin/dirname /usr/bin/install /usr/bin/cmp /usr/bin/mkdir \
           /usr/bin/grep /usr/bin/cp /usr/bin/rm /usr/bin/head \
-          /usr/bin/timeout /usr/bin/sha256sum /usr/bin/mv; do
+          /usr/bin/timeout /usr/bin/sha256sum /usr/bin/mv \
+          /usr/bin/rmdir; do
   [ -x "$_t" ] || die "missing trusted tool: $_t"
 done
 HYPRCTL=/usr/bin/hyprctl
@@ -89,9 +89,12 @@ refuse_link() {
 }
 
 # Content hash of a regular file (empty stdout + nonzero when unreadable).
+# sha256sum prefixes an escaped line with '\' when the path has a backslash or
+# newline; strip that before splitting off the digest.
 file_hash() {
   local line
   line="$(/usr/bin/sha256sum -- "$1" 2>/dev/null)" || return 1
+  line="${line#\\}"
   printf '%s\n' "${line%% *}"
 }
 
@@ -110,14 +113,14 @@ owned_hash_for() {
   return 0
 }
 
-# True when an existing file is byte-identical to a file an earlier release
-# shipped (ownership for installs that predate the state record).
+# True when an existing file is byte-identical to a file a previous release
+# shipped (ownership fallback when the state record is missing).
 is_known_previous_install() {
   local dest="$1" h x list
   h="$(file_hash "$dest")" || return 1
   case "$dest" in
-    "$BIN_DST") list="$LEGACY_HELPER_HASHES" ;;
-    "$RULES_DST") list="$LEGACY_RULE_HASHES" ;;
+    "$BIN_DST") list="$KNOWN_HELPER_HASHES" ;;
+    "$RULES_DST") list="$KNOWN_RULE_HASHES" ;;
     *) return 1 ;;
   esac
   for x in $list; do
@@ -147,7 +150,8 @@ state_set() {
   /usr/bin/mv -f -- "$tmp" "$STATE_FILE"
 }
 
-# Forget a path after it was removed.
+# Forget a path after it was removed. An emptied state record/directory is
+# cleaned up too, so uninstall leaves no empty bookkeeping behind.
 state_drop() {
   local path="$1" tmp
   [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] || return 0
@@ -158,6 +162,10 @@ state_drop() {
     printf '%s\t%s\n' "$h" "$p"
   done < "$STATE_FILE" > "$tmp"
   /usr/bin/mv -f -- "$tmp" "$STATE_FILE"
+  if [ ! -s "$STATE_FILE" ]; then
+    /usr/bin/rm -f -- "$STATE_FILE"
+    /usr/bin/rmdir -- "$STATE_DIR" 2>/dev/null || true
+  fi
 }
 
 # Never clobber an older backup: .bak, then .bak.1, .bak.2, ...
@@ -190,6 +198,7 @@ install_owned_file() {
       if { [ -z "$owned" ] || [ "$owned" != "$cur" ]; } && ! is_known_previous_install "$dest"; then
         msg "keeping modified or unrelated $label (not overwritten): $dest"
         msg "  re-run with --force to replace it (a backup is written first)"
+        if [ "$label" = "toggle helper" ]; then HELPER_KEPT=1; fi
         return 0
       fi
     fi
@@ -317,7 +326,12 @@ do_install() {
   # exposes the bind description (not the exec path) under dispatcher __lua.
   binds="$(hypr_out binds | /usr/bin/grep -c 'Toggle Bitwarden' || true)"
   [ "$binds" = "1" ] || msg "warning: expected exactly 1 bitwarden keybind, found $binds"
-  msg "Installed. Press SUPER + SHIFT + B for Bitwarden."
+  if [ "$HELPER_KEPT" = "1" ]; then
+    msg "warning: kept your existing helper at $BIN_DST; SUPER + SHIFT + B will run that file, not the plugin's helper."
+    msg "Install finished without installing the plugin helper. Re-run with --force to replace it."
+  else
+    msg "Installed. Press SUPER + SHIFT + B for Bitwarden."
+  fi
 }
 
 do_uninstall() {

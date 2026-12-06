@@ -15,6 +15,9 @@ REPO = os.path.dirname(HERE)
 INSTALL = os.path.join(REPO, "install.sh")
 REPO_HELPER = os.path.join(REPO, "bitwarden-dropdown")
 REPO_RULES = os.path.join(REPO, "hypr", "bitwarden.lua")
+FIXTURES = os.path.join(HERE, "fixtures")
+OLD_HELPER = os.path.join(FIXTURES, "bitwarden-dropdown-1.0.3")
+OLD_RULES = os.path.join(FIXTURES, "bitwarden.lua-1.0.3")
 
 
 def _wf(path, text):
@@ -89,6 +92,35 @@ class TestOwnedInstall(InstallCase):
         self.assertNotIn("meviusisback.bitwarden-dropdown", hypr, "hook left behind")
         binds = _rf(os.path.join(self.home, ".config", "hypr", "bindings.lua"))
         self.assertNotIn("meviusisback.bitwarden-dropdown", binds, "keybind left behind")
+        state = os.path.join(
+            self.home, ".local", "state",
+            "meviusisback.bitwarden-dropdown", "installed-files",
+        )
+        self.assertFalse(os.path.exists(state), "empty state file left behind")
+        self.assertFalse(os.path.exists(os.path.dirname(state)),
+                         "empty state directory left behind")
+
+    def test_previous_release_replaced_when_state_file_is_missing(self):
+        """(item 2) Recognise a shipped previous release after state loss."""
+        self.install()  # creates the state record
+        state = os.path.join(
+            self.home, ".local", "state",
+            "meviusisback.bitwarden-dropdown", "installed-files",
+        )
+        self.assertTrue(os.path.isfile(state), "test setup must create state")
+        os.unlink(state)  # simulate a cleared/lost state record
+        _wf(self.bin, _rf(OLD_HELPER))
+        _wf(self.rules, _rf(OLD_RULES))
+
+        proc = self.install()
+        self.assertEqual(_rf(self.bin), _rf(REPO_HELPER),
+                         "previous-release helper was not upgraded after state loss")
+        self.assertEqual(_rf(self.rules), _rf(REPO_RULES),
+                         "previous-release rule was not upgraded after state loss")
+        self.assertTrue(any(_rf(b) == _rf(OLD_HELPER) for b in self.backups(self.bin)))
+        self.assertTrue(any(_rf(b) == _rf(OLD_RULES) for b in self.backups(self.rules)))
+        self.assertIn("toggle helper installed", proc.stdout)
+        self.assertIn("window rule installed", proc.stdout)
 
     def test_install_refreshes_the_ownership_record(self):
         self.install()
@@ -140,7 +172,8 @@ class TestInstallPreservesModified(InstallCase):
         self.assertEqual(self.backups(self.bin), [], "kept file must not be 'backed up'")
 
     def test_b1_pre_existing_unrelated_helper_survives_install(self):
-        """No prior record + different content => unrelated, keep it."""
+        """No prior record + different content => unrelated, keep it, and do not
+        claim a working install: the keybind runs the kept file."""
         os.makedirs(os.path.dirname(self.bin))
         unrelated = "#!/bin/sh\necho someone-elses-helper\n"
         _wf(self.bin, unrelated)
@@ -148,6 +181,8 @@ class TestInstallPreservesModified(InstallCase):
         proc = self.install()
         self.assertEqual(_rf(self.bin), unrelated)
         self.assertIn("keeping modified or unrelated toggle helper", proc.stdout)
+        self.assertIn("SUPER + SHIFT + B will run that file", proc.stdout)
+        self.assertNotIn("Installed. Press SUPER + SHIFT + B", proc.stdout)
 
     def test_modified_rule_survives_install_and_is_reported(self):
         self.install()
