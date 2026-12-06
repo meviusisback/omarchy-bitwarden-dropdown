@@ -36,12 +36,20 @@ CASES = [
         "test_parsing.TestWindowIdentity.test_admission_rejects_tmp_electron_exe",
     ),
     (
-        "positive argv token check",
+        "identity composition AND (not OR fallback)",
         "bitwarden-dropdown",
-        "if not argv_ok(args):",
-        "if False:",
+        "return argv_ok(args) and (exe is None or exe_ok(exe))",
+        "return argv_ok(args) or (exe is None or exe_ok(exe))",
         2,
-        "test_parsing.TestWindowIdentity.test_admission_rejects_argv_substring_spoof",
+        "test_parsing.TestWindowIdentity.test_unrelated_electron_exe_alone_is_not_identity",
+    ),
+    (
+        "restore full identity (address+pid+class)",
+        "bitwarden-dropdown",
+        '  [ "$a" = "$WADDR" ] && [ "$pid" = "$WPID" ] && [ "$cls" = "$WCLS" ] || return 0',
+        '  [ "$a" = "$WADDR" ] && [ "$cls" = "$WCLS" ] || return 0',
+        1,
+        "test_parsing.TestPresentationRetry.test_give_up_does_not_move_a_same_address_different_pid_window",
     ),
     (
         "mid-toggle identity adoption guard",
@@ -96,7 +104,7 @@ CASES = [
 
 def run_case(case):
     name, rel, old, new, expected, test = case
-    with tempfile.TemporaryDirectory(prefix="bw-guard-", dir="/tmp/opencode") as td:
+    with tempfile.TemporaryDirectory(prefix="bw-guard-") as td:
         dst = os.path.join(td, "repo")
         shutil.copytree(
             ROOT, dst,

@@ -151,6 +151,11 @@ def exe_ok(link):
     real = os.path.realpath(link[:-len(" (deleted)")] if link.endswith(" (deleted)") else link)
     return (os.path.basename(real).lower() in EXE_NAMES
             and real.startswith(EXE_ROOTS))
+def identity_ok(exe, args):
+    # IDENTITY = argv_ok(args) AND (exe unreadable OR exe_ok(exe)). This is a
+    # conjunction, never an OR fallback: a generic Electron exe under /usr or
+    # /app cannot identify Bitwarden on its own.
+    return argv_ok(args) and (exe is None or exe_ok(exe))
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -167,17 +172,14 @@ for c in data:
         pid_i = int(pid)
         if pid_i <= 1:
             continue  # fail closed: a bogus pid must not fall through to trust class
-        # Exe identity (M4): the real app is Chromium-sandboxed (non-dumpable),
-        # so /proc/<pid>/exe is EACCES even for same-UID. An UNREADABLE exe
-        # therefore defers to the exact argv token below; a readable exe must
-        # pass the exact-basename + system-prefix check (a /tmp/electron or
-        # /usr/bin/evil binary is rejected).
+        # Exe identity: the real app is Chromium-sandboxed (non-dumpable), so
+        # /proc/<pid>/exe is EACCES even for same-UID. An unreadable exe defers
+        # to the exact argv token; a readable exe must be an allowed binary under
+        # a system prefix. The two are ANDed in identity_ok below.
         try:
             exe = os.readlink("%s/%d/exe" % (proc_root, pid_i))
         except OSError:
             exe = None  # unreadable (sandboxed/dumpable=0): defer to argv
-        if exe is not None and not exe_ok(exe):
-            continue  # readable but wrong binary/path: definite spoof
         with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
             raw = fh.read(4096)
         args = []
@@ -189,8 +191,8 @@ for c in data:
             # exact-token check below.
             args.extend(x for x in part.split(b" ") if x)
         args = [x.decode("utf-8", "surrogateescape") for x in args]
-        if not argv_ok(args):
-            continue  # class spoof: no exact Bitwarden launch token in argv
+        if not identity_ok(exe, args):
+            continue  # class spoof: no positive Bitwarden identity
     except (OSError, ValueError, TypeError):
         continue  # fail closed: any pid/proc anomaly -> skip, never trust class
     ws = c.get("workspace")
@@ -259,6 +261,11 @@ def exe_ok(link):
     real = os.path.realpath(link[:-len(" (deleted)")] if link.endswith(" (deleted)") else link)
     return (os.path.basename(real).lower() in EXE_NAMES
             and real.startswith(EXE_ROOTS))
+def identity_ok(exe, args):
+    # IDENTITY = argv_ok(args) AND (exe unreadable OR exe_ok(exe)). This is a
+    # conjunction, never an OR fallback: a generic Electron exe under /usr or
+    # /app cannot identify Bitwarden on its own.
+    return argv_ok(args) and (exe is None or exe_ok(exe))
 try:
     data = json.load(sys.stdin)
 except Exception:
@@ -283,8 +290,6 @@ for c in data:
             exe = os.readlink("%s/%d/exe" % (proc_root, pid_i))
         except OSError:
             exe = None
-        if exe is not None and not exe_ok(exe):
-            continue  # readable but wrong binary/path: definite spoof
         with open("%s/%d/cmdline" % (proc_root, pid_i), "rb") as fh:
             raw = fh.read(4096)
         args = []
@@ -294,8 +299,8 @@ for c in data:
             # Real /proc/cmdline is NUL-separated; fixtures may use spaces.
             args.extend(x for x in part.split(b" ") if x)
         args = [x.decode("utf-8", "surrogateescape") for x in args]
-        if not argv_ok(args):
-            continue  # no exact Bitwarden launch token in argv
+        if not identity_ok(exe, args):
+            continue  # no positive Bitwarden identity
     except (OSError, ValueError, TypeError):
         continue
     ws = c.get("workspace")

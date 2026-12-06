@@ -394,6 +394,33 @@ class TestWindowIdentity(unittest.TestCase):
                                cls="Bitwarden")
         self.assertEqual(out, "0 none")
 
+    def test_unrelated_electron_exe_alone_is_not_identity(self):
+        """IDENTITY is argv_ok AND (exe unreadable OR exe_ok), never OR: a real
+        Electron binary with non-Bitwarden argv must not pass on exe alone."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7102, b"differentapp --option\x00",
+                              exe="/usr/lib/electron39/electron")
+            presence, _ = run_clients([client(pid=7102)], proc_root=root)
+            admitted, _ = run_admit([client(pid=7102, address="0xabc123")],
+                                    addr="0xabc123", pid=7102, proc_root=root,
+                                    cls="Bitwarden")
+        self.assertEqual(presence, "0 none")
+        self.assertEqual(admitted, "0 none")
+
+    def test_right_argv_cannot_override_unrelated_electron_exe(self):
+        """The conjunction in the other direction: right argv but an exe that is
+        an unrelated Electron-style binary outside the allowlist is refused."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7103,
+                              b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00",
+                              exe="/usr/bin/unrelated-electron")
+            presence, _ = run_clients([client(pid=7103)], proc_root=root)
+            admitted, _ = run_admit([client(pid=7103, address="0xabc123")],
+                                    addr="0xabc123", pid=7103, proc_root=root,
+                                    cls="Bitwarden")
+        self.assertEqual(presence, "0 none")
+        self.assertEqual(admitted, "0 none")
+
     def test_admission_rejects_non_hex_address_argument(self):
         with tempfile.TemporaryDirectory() as root:
             make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
@@ -489,6 +516,18 @@ admit_for_presentation
         self.assertEqual(proc.returncode, 42)
         self.assertGreaterEqual(marks.count("pull"), 3)
         self.assertNotIn("restore:", marks, "a window not on special must not be moved")
+        self.assertIn("notify:", marks)
+
+    def test_give_up_does_not_move_a_same_address_different_pid_window(self):
+        """Restore compares the full identity, not just the address: a reused
+        handle with a different pid is not ours to move."""
+        proc, marks = self._run(
+            'if [ "$n" -ge 4 ]; then echo "1 special:bitwarden 0xabc123 9999 Bitwarden"; '
+            'else echo "1 special:bitwarden 0xabc123 4242 Bitwarden"; fi',
+            'echo "0 none"',
+        )
+        self.assertEqual(proc.returncode, 42)
+        self.assertNotIn("restore:", marks, "same address + different pid must not be moved")
         self.assertIn("notify:", marks)
 
     def test_different_window_mid_toggle_is_not_adopted(self):
