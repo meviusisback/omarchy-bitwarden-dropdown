@@ -1,13 +1,18 @@
 -- BEGIN meviusisback.bitwarden-dropdown (generated; do not edit)
 -- Bitwarden as a dropdown overlay on its own special workspace.
--- The rule assigns the workspace + float + centering at first map; the SIZE is
--- deliberately NOT forced -- Bitwarden (Electron) sizes/reflows its own window,
--- and forcing a fixed box (e.g. 70%x50%) clipped the app's content at the
--- bottom. The toggle script only shows/hides the workspace; it never resizes.
+-- This rule deliberately does NOT assign a workspace: a class match alone must
+-- never admit a window to the dropdown. The toggle script verifies the process,
+-- captures that window's compositor address in the same read, and moves only
+-- that address to special:bitwarden before showing it. A different window with
+-- the same class is never routed or shown by this plugin.
+-- The rule still gives the verified app its dropdown look at first map: float +
+-- centering + border. The SIZE is deliberately NOT forced -- Bitwarden
+-- (Electron) sizes/reflows its own window, and forcing a fixed box (e.g.
+-- 70%x50%) clipped the app's content at the bottom. The toggle script only
+-- moves/shows/hides the captured window; it never resizes.
 -- NOTE: move={"center","36"}'s y is effectively inert here (the window lands
 -- vertically centered); kept for parity with the ente-auth template.
 o.window("Bitwarden", {
-  workspace = "special:bitwarden",
   float = true,
   move = { "center", "36" },
   animation = "slide top",

@@ -25,27 +25,49 @@ PY = sys.executable or "/usr/bin/python3"
 
 
 def extract_helpers():
-    """Pull CLIENTS_PY and MONITORS_PY out of the bash script between PYEOF marks."""
+    """Pull CLIENTS_PY, ADMIT_PY and MONITORS_PY out of the bash script."""
     with open(SCRIPT, "r", encoding="utf-8") as h:
         src = h.read()
     blocks = re.findall(r"read -r -d '' (\w+) <<'PYEOF' \|\| true\n(.*?)\nPYEOF\n", src, re.DOTALL)
     found = {name: code for name, code in blocks}
-    for req in ("CLIENTS_PY", "MONITORS_PY"):
+    for req in ("CLIENTS_PY", "ADMIT_PY", "MONITORS_PY"):
         if req not in found:
             raise AssertionError(f"{req} heredoc not found between PYEOF markers")
-    return found["CLIENTS_PY"], found["MONITORS_PY"]
+    return found["CLIENTS_PY"], found["ADMIT_PY"], found["MONITORS_PY"]
 
 
-CLIENTS_PY, MONITORS_PY = extract_helpers()
+CLIENTS_PY, ADMIT_PY, MONITORS_PY = extract_helpers()
 
 
-def run_clients(fixture, app="Bitwarden", proc_root=None):
+def run_clients(fixture, app="Bitwarden", proc_root=None, identity=False):
     """Run the CLIENTS_PY helper against a fixture; returns (stdout, returncode)."""
     env = {"APP": app, "PATH": "/usr/bin"}
     if proc_root:
         env["PROC_ROOT"] = proc_root
+    if identity:
+        env["IDENTITY"] = "1"
     proc = subprocess.run(
         [PY, "-I", "-E", "-s", "-c", CLIENTS_PY],
+        input=fixture if isinstance(fixture, str) else json.dumps(fixture),
+        capture_output=True, text=True, env=env, timeout=10,
+    )
+    return proc.stdout.strip(), proc.returncode
+
+
+def run_admit(fixture, addr, pid, app="Bitwarden", proc_root=None, cls=None):
+    """Run the ADMIT_PY helper against a fresh clients fixture."""
+    env = {
+        "APP": app,
+        "PATH": "/usr/bin",
+        "EXPECT_ADDR": addr,
+        "EXPECT_PID": str(pid),
+    }
+    if cls is not None:
+        env["EXPECT_CLASS"] = cls
+    if proc_root:
+        env["PROC_ROOT"] = proc_root
+    proc = subprocess.run(
+        [PY, "-I", "-E", "-s", "-c", ADMIT_PY],
         input=fixture if isinstance(fixture, str) else json.dumps(fixture),
         capture_output=True, text=True, env=env, timeout=10,
     )
@@ -63,8 +85,9 @@ def run_monitors(fixture, wsfull="special:bitwarden"):
     return proc.stdout.strip(), proc.returncode
 
 
-def client(cls="Bitwarden", title="Bitwarden", ws=3, pid=None, **extra):
-    c = {"class": cls, "title": title, "workspace": {"id": ws, "name": str(ws)}}
+def client(cls="Bitwarden", title="Bitwarden", ws=3, pid=None, address="0x1111", **extra):
+    c = {"class": cls, "title": title, "address": address,
+         "workspace": {"id": ws, "name": str(ws)}}
     if pid is not None:
         c["pid"] = pid
     c.update(extra)
@@ -153,20 +176,20 @@ class TestExtraction(unittest.TestCase):
 class TestClientMatch(unittest.TestCase):
     def test_real_shape_present(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, rc = run_clients([client(pid=4242)], proc_root=root)
         self.assertEqual(rc, 0)
         self.assertEqual(out, "1 3")
 
     def test_case_insensitive_bitwarden(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients([client(cls="bitwarden", pid=4242)], proc_root=root)
         self.assertEqual(out, "1 3")
 
     def test_case_insensitive_upper(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients([client(cls="BITWARDEN", pid=4242)], proc_root=root)
         self.assertEqual(out, "1 3")
 
@@ -174,7 +197,7 @@ class TestClientMatch(unittest.TestCase):
         # Observed live under the widget env -i launch path: class exactly
         # 'Bitwarden', pid -> electron main process cmdline with app.asar.
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 3157640, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 3157640, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients(
                 [{"class": "Bitwarden", "title": "Bitwarden", "pid": 3157640,
                   "workspace": {"id": 1, "name": "1"}, "mapped": True, "hidden": False}],
@@ -199,17 +222,48 @@ class TestClientMatch(unittest.TestCase):
         """M4: class=Bitwarden + 'bitwarden' in argv but the exe is a DIFFERENT
         binary -> rejected (argv-substring spoofing no longer passes)."""
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 7777, b"/usr/bin/evil --bitwarden-helper\x00",
+            make_proc_fixture(root, 7777, b"/usr/bin/evil\x00--bitwarden-helper\x00",
                               exe="/usr/bin/evil")
             out, _ = run_clients([client(pid=7777)], proc_root=root)
         self.assertEqual(out, "0 none")
+
+    def test_tmp_electron_exe_is_rejected(self):
+        """HIGH: a readable exe outside the system prefixes is not Bitwarden,
+        even when its basename is 'electron' and argv has the real app.asar."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7100,
+                              b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00",
+                              exe="/tmp/electron")
+            out, _ = run_clients([client(pid=7100)], proc_root=root)
+        self.assertEqual(out, "0 none")
+
+    def test_argv_substring_spoof_is_rejected(self):
+        """HIGH: an unreadable exe + argv merely containing '--bitwarden' is not
+        a positive launch identity (old substring check accepted it)."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7101, b"differentapp\x00--bitwarden\x00", exe=None)
+            out, _ = run_clients([client(pid=7101)], proc_root=root)
+        self.assertEqual(out, "0 none")
+
+    def test_token_inside_one_argv_entry_is_rejected(self):
+        """A single argv entry that merely contains the launcher path (here
+        '-o /usr/bin/bitwarden-desktop') is not an exact token."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7104,
+                              b"-o /usr/bin/bitwarden-desktop\x00", exe=None)
+            presence, _ = run_clients([client(pid=7104)], proc_root=root)
+            admitted, _ = run_admit([client(pid=7104, address="0xabc123")],
+                                    addr="0xabc123", pid=7104, proc_root=root,
+                                    cls="Bitwarden")
+        self.assertEqual(presence, "0 none")
+        self.assertEqual(admitted, "0 none")
 
     def test_sandboxed_unreadable_exe_matches(self):
         """M4 must NOT reject the real app: its Chromium-sandboxed /proc/<pid>/exe
         is EACCES (no exe symlink in the fixture), so identity defers to cmdline."""
         with tempfile.TemporaryDirectory() as root:
             make_proc_fixture(root, 4242,
-                              b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00",
+                              b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00",
                               exe=None)  # unreadable exe, like the live app
             out, _ = run_clients([client(pid=4242)], proc_root=root)
         self.assertEqual(out, "1 3")
@@ -218,14 +272,14 @@ class TestClientMatch(unittest.TestCase):
         """M4: a genuine CAPITALIZED exe path (/opt/Bitwarden/Bitwarden) must match,
         not be rejected as a spoof (re-audit case-sensitivity fix)."""
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/opt/Bitwarden/Bitwarden --app\x00",
+            make_proc_fixture(root, 4242, b"/opt/Bitwarden/Bitwarden\x00--app\x00",
                               exe="/opt/Bitwarden/Bitwarden")
             out, _ = run_clients([client(pid=4242)], proc_root=root)
         self.assertEqual(out, "1 3")
 
     def test_other_class_ignored(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients([client(cls="foot"), client(pid=4242)], proc_root=root)
         self.assertEqual(out, "1 3")
 
@@ -236,6 +290,321 @@ class TestClientMatch(unittest.TestCase):
     def test_empty_list(self):
         out, _ = run_clients([])
         self.assertEqual(out, "0 none")
+
+
+class TestWindowIdentity(unittest.TestCase):
+    """Presentation identity: the window admitted to the dropdown is the exact
+    address+pid the presence read verified, captured in the same read."""
+
+    def test_capture_includes_address_pid_and_class(self):
+        """The capture read carries the compositor handle, not just class."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, rc = run_clients([client(pid=4242, address="0xabc123")],
+                                  proc_root=root, identity=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "1 3 0xabc123 4242 Bitwarden")
+
+    def test_capture_skips_verified_process_without_address(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, _ = run_clients([client(pid=4242, address=None)],
+                                 proc_root=root, identity=True)
+        self.assertEqual(out, "0 none")
+
+    def test_hostile_address_is_not_captured(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, _ = run_clients([client(pid=4242, address='0x1"; touch /tmp/pwn; "')],
+                                 proc_root=root, identity=True)
+        self.assertEqual(out, "0 none")
+
+    def test_a1_same_class_different_identity_is_not_admitted(self):
+        """(a1) A same-class window with a different address/pid must not satisfy
+        an admission for the captured identity."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 5555, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            # Fixture holds ONLY a different same-class window.
+            out, rc = run_admit([client(pid=5555, address="0xdead")],
+                                addr="0xabc123", pid=4242, proc_root=root)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "0 none")
+
+    def test_a1b_same_pid_different_address_is_not_admitted(self):
+        """The address check has its own failing test: same pid + class, only
+        the compositor handle differs."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, rc = run_admit([client(pid=4242, address="0xdead")],
+                                addr="0xabc123", pid=4242, proc_root=root,
+                                cls="Bitwarden")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "0 none")
+
+    def test_a1c_same_identity_different_class_string_is_not_admitted(self):
+        """Class is part of the pairing: an exact class-string mismatch is refused
+        even when APP matches case-insensitively and address/pid line up."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, _ = run_admit([client(pid=4242, address="0xabc123", cls="bitwarden")],
+                               addr="0xabc123", pid=4242, proc_root=root,
+                               cls="Bitwarden")
+        self.assertEqual(out, "0 none")
+
+    def test_a2_verified_window_is_admitted_with_captured_identity(self):
+        """(a2) The exact captured window is admitted and its workspace is what
+        presentation uses."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, rc = run_admit(
+                [client(pid=4242, address="0xabc123", ws="special:bitwarden")],
+                addr="0xabc123", pid=4242, proc_root=root,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "1 special:bitwarden")
+
+    def test_a2_pid_must_match_too(self):
+        """Address alone is not identity: same address, different pid is refused."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 5555, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, _ = run_admit([client(pid=5555, address="0xabc123")],
+                               addr="0xabc123", pid=4242, proc_root=root)
+        self.assertEqual(out, "0 none")
+
+    def test_a3_new_window_after_capture_is_not_substituted(self):
+        """(a3) If the captured window is gone and a new verified window exists,
+        admission for the OLD identity fails; a fresh capture names the new one
+        instead of silently reusing the old identity."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 6001, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            new_fixture = [client(pid=6001, address="0xfeed", ws="special:bitwarden")]
+            old_out, _ = run_admit(new_fixture, addr="0xabc123", pid=4242, proc_root=root)
+            fresh_out, _ = run_clients(new_fixture, proc_root=root, identity=True)
+        self.assertEqual(old_out, "0 none")               # not admitted as the old window
+        self.assertEqual(fresh_out, "1 special:bitwarden 0xfeed 6001 Bitwarden")
+        self.assertNotIn("0xabc123", fresh_out)           # new capture, not the old identity
+
+    def test_admission_fails_closed_on_bad_json(self):
+        out, rc = run_admit("not json {{{", addr="0xabc123", pid=4242)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "2 err")
+
+    def test_admission_rejects_tmp_electron_exe(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7100,
+                              b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00",
+                              exe="/tmp/electron")
+            out, _ = run_admit([client(pid=7100, address="0xabc123")],
+                               addr="0xabc123", pid=7100, proc_root=root,
+                               cls="Bitwarden")
+        self.assertEqual(out, "0 none")
+
+    def test_admission_rejects_argv_substring_spoof(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7101, b"differentapp\x00--bitwarden\x00", exe=None)
+            out, _ = run_admit([client(pid=7101, address="0xabc123")],
+                               addr="0xabc123", pid=7101, proc_root=root,
+                               cls="Bitwarden")
+        self.assertEqual(out, "0 none")
+
+    def test_unrelated_electron_exe_alone_is_not_identity(self):
+        """IDENTITY is argv_ok AND (exe unreadable OR exe_ok), never OR: a real
+        Electron binary with non-Bitwarden argv must not pass on exe alone."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7102, b"differentapp\x00--option\x00",
+                              exe="/usr/lib/electron39/electron")
+            presence, _ = run_clients([client(pid=7102)], proc_root=root)
+            admitted, _ = run_admit([client(pid=7102, address="0xabc123")],
+                                    addr="0xabc123", pid=7102, proc_root=root,
+                                    cls="Bitwarden")
+        self.assertEqual(presence, "0 none")
+        self.assertEqual(admitted, "0 none")
+
+    def test_right_argv_cannot_override_unrelated_electron_exe(self):
+        """The conjunction in the other direction: right argv but an exe that is
+        an unrelated Electron-style binary outside the allowlist is refused."""
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 7103,
+                              b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00",
+                              exe="/usr/bin/unrelated-electron")
+            presence, _ = run_clients([client(pid=7103)], proc_root=root)
+            admitted, _ = run_admit([client(pid=7103, address="0xabc123")],
+                                    addr="0xabc123", pid=7103, proc_root=root,
+                                    cls="Bitwarden")
+        self.assertEqual(presence, "0 none")
+        self.assertEqual(admitted, "0 none")
+
+    def test_admission_rejects_non_hex_address_argument(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
+            out, _ = run_admit([client(pid=4242, address="0xabc123")],
+                               addr='0x1"; os.execute("x")', pid=4242, proc_root=root)
+        self.assertEqual(out, "0 none")
+
+    def test_presentation_moves_verified_address_not_class(self):
+        """The bash pull/admission path must name the captured address; a class
+        lookup would re-open the substitution hole."""
+        with open(SCRIPT, "r", encoding="utf-8") as h:
+            src = h.read()
+        m = re.search(r"pull_into_special\(\) \{.*?\n\}", src, re.DOTALL)
+        assert m is not None, "pull_into_special not found"
+        # Strip comments so the doc text mentioning class is not mistaken for code.
+        body = "\n".join(ln for ln in m.group(0).splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn('w.address ==', body)
+        self.assertNotIn('w.class', body)
+        self.assertIn('pull_into_special "$WADDR"', src)
+        self.assertIn('admit_window "$WADDR" "$WPID" "$WCLS"', src)
+
+
+class TestPresentationRetry(unittest.TestCase):
+    """The move into the dropdown is polled, and a failed move is surfaced; the
+    restore path only touches the exact captured window after a fresh read."""
+
+    def _extract(self):
+        with open(SCRIPT, "r", encoding="utf-8") as h:
+            src = h.read()
+        parts = []
+        for name in ("restore_captured_if_on_special", "admit_for_presentation"):
+            m = re.search(r"\n%s\(\) \{.*?\n\}\n" % name, src, re.DOTALL)
+            assert m is not None, "%s not found" % name
+            parts.append(m.group(0))
+        return "\n".join(parts)
+
+    def _run(self, capture_body, admit_body):
+        with tempfile.TemporaryDirectory() as td:
+            mark = os.path.join(td, "mark")
+            count = os.path.join(td, "count")
+            script = os.path.join(td, "case.sh")
+            body = f"""#!/usr/bin/bash
+set -u
+WSFULL=special:bitwarden
+WSW=1
+WADDR=0xabc123
+WPID=4242
+WCLS=Bitwarden
+SLEEP=/usr/bin/true
+MARK={mark}
+COUNT={count}
+die() {{ printf 'DIE:%s\\n' "$*" >&2; exit 42; }}
+capture_state() {{
+  echo cap >> "$MARK"
+  n=$(/usr/bin/cat "$COUNT" 2>/dev/null || /usr/bin/echo 0)
+  n=$((n + 1))
+  /usr/bin/echo "$n" > "$COUNT"
+  {capture_body}
+}}
+pull_into_special() {{ echo pull >> "$MARK"; }}
+admit_window() {{ {admit_body}; }}
+move_to_workspace() {{ echo "restore:$1:$2" >> "$MARK"; }}
+notify_failure() {{ echo "notify:$1" >> "$MARK"; }}
+{self._extract()}
+admit_for_presentation
+"""
+            _wf(script, body)
+            proc = subprocess.run(["/usr/bin/bash", script], capture_output=True,
+                                  text=True, timeout=15)
+            marks = _rf(mark) if os.path.exists(mark) else ""
+        return proc, marks
+
+    def test_give_up_restores_only_the_captured_window_still_on_special(self):
+        """Give-up branch 1: exact captured identity re-read on the special
+        workspace -> it is moved back."""
+        proc, marks = self._run(
+            'echo "1 special:bitwarden 0xabc123 4242 Bitwarden"',
+            'echo "0 none"',
+        )
+        self.assertEqual(proc.returncode, 42)          # died closed after retries
+        self.assertGreaterEqual(marks.count("cap"), 3)  # ~1s poll, not one shot
+        self.assertIn("restore:0xabc123:1", marks)      # moved back to its origin
+        self.assertIn("notify:", marks)                 # keybind user can see it
+        self.assertIn("refusing to show it", proc.stderr)
+
+    def test_give_up_does_not_move_a_window_that_is_not_on_special(self):
+        """Give-up branch 2: the fresh read says the window is elsewhere -> it is
+        left untouched and only the notification fires."""
+        proc, marks = self._run(
+            'echo "1 1 0xabc123 4242 Bitwarden"',
+            'echo "0 none"',
+        )
+        self.assertEqual(proc.returncode, 42)
+        self.assertGreaterEqual(marks.count("pull"), 3)
+        self.assertNotIn("restore:", marks, "a window not on special must not be moved")
+        self.assertIn("notify:", marks)
+
+    def test_give_up_does_not_move_a_same_address_different_pid_window(self):
+        """Restore compares the full identity, not just the address: a reused
+        handle with a different pid is not ours to move."""
+        proc, marks = self._run(
+            'if [ "$n" -ge 4 ]; then echo "1 special:bitwarden 0xabc123 9999 Bitwarden"; '
+            'else echo "1 special:bitwarden 0xabc123 4242 Bitwarden"; fi',
+            'echo "0 none"',
+        )
+        self.assertEqual(proc.returncode, 42)
+        self.assertNotIn("restore:", marks, "same address + different pid must not be moved")
+        self.assertIn("notify:", marks)
+
+    def test_different_window_mid_toggle_is_not_adopted(self):
+        """Security follow-up: a new address/pid after the initiating capture is
+        never silently adopted; fail closed and touch nothing."""
+        proc, marks = self._run(
+            'echo "1 special:bitwarden 0xfeed 6001 Bitwarden"',
+            'echo "1 special:bitwarden"',
+        )
+        self.assertEqual(proc.returncode, 42)
+        self.assertIn("notify:", marks)
+        self.assertIn("identity changed", proc.stderr)
+        self.assertNotIn("restore:", marks, "must not move a different window")
+
+    def test_move_that_lands_on_retry_is_accepted(self):
+        proc, marks = self._run(
+            'if [ "$n" -ge 2 ]; then echo "1 special:bitwarden 0xabc123 4242 Bitwarden"; '
+            'else echo "1 1 0xabc123 4242 Bitwarden"; fi',
+            'echo "1 special:bitwarden"',
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("cap", marks)
+        self.assertNotIn("restore:", marks)
+        self.assertNotIn("notify:", marks)
+
+
+class TestIdentityVisibility(unittest.TestCase):
+    """status/icon must not report VISIBLE=1 for a different window parked on
+    special:bitwarden."""
+
+    def _run(self, capture_line, shown):
+        with open(SCRIPT, "r", encoding="utf-8") as h:
+            src = h.read()
+        m = re.search(r"\nvisible_now\(\) \{.*?\n\}\n", src, re.DOTALL)
+        assert m is not None, "visible_now not found"
+        with tempfile.TemporaryDirectory() as td:
+            script = os.path.join(td, "case.sh")
+            body = f"""#!/usr/bin/bash
+set -u
+WSFULL=special:bitwarden
+capture_state() {{ echo "{capture_line}"; }}
+special_shown() {{ echo "{shown}"; }}
+{m.group(0)}
+visible_now
+"""
+            _wf(script, body)
+            proc = subprocess.run(["/usr/bin/bash", script], capture_output=True,
+                                  text=True, timeout=15)
+        return proc.stdout.strip()
+
+    def test_verified_window_on_shown_special_is_visible(self):
+        self.assertEqual(self._run(
+            "1 special:bitwarden 0xabc123 4242 Bitwarden", "1"), "1")
+
+    def test_verified_window_elsewhere_is_not_visible(self):
+        self.assertEqual(self._run(
+            "1 1 0xabc123 4242 Bitwarden", "1"), "0")
+
+    def test_no_verified_window_is_not_visible(self):
+        self.assertEqual(self._run("0 none none none none", "1"), "0")
+
+    def test_hidden_special_is_not_visible(self):
+        self.assertEqual(self._run(
+            "1 special:bitwarden 0xabc123 4242 Bitwarden", "0"), "0")
 
 
 class TestHostileFixtures(unittest.TestCase):
@@ -251,7 +620,7 @@ class TestHostileFixtures(unittest.TestCase):
 
     def test_non_dict_entries(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients(["junk", None, 42, client(pid=4242)], proc_root=root)
         self.assertEqual(out, "1 3")
 
@@ -261,26 +630,26 @@ class TestHostileFixtures(unittest.TestCase):
 
     def test_missing_workspace_field(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients([{"class": "Bitwarden", "pid": 4242, "title": "x"}], proc_root=root)
         self.assertEqual(out, "1 none")
 
     def test_null_workspace(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients([{"class": "Bitwarden", "pid": 4242, "workspace": None}], proc_root=root)
         self.assertEqual(out, "1 none")
 
     def test_workspace_not_dict(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients([{"class": "Bitwarden", "pid": 4242, "workspace": "3"}], proc_root=root)
         self.assertEqual(out, "1 none")
 
     def test_workspace_name_charset_validated(self):
         """A workspace name with shell metacharacters must be neutralised to 'none'."""
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             for hostile in ["3; touch /tmp/pwn", "$(touch /tmp/pwn)", "a b", "x\ny", "3`id`"]:
                 out, _ = run_clients(
                     [{"class": "Bitwarden", "pid": 4242, "workspace": {"name": hostile}}],
@@ -290,7 +659,7 @@ class TestHostileFixtures(unittest.TestCase):
 
     def test_workspace_name_valid_special_passes(self):
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             out, _ = run_clients(
                 [{"class": "Bitwarden", "pid": 4242, "workspace": {"name": "special:bitwarden"}}],
                 proc_root=root,
@@ -300,7 +669,7 @@ class TestHostileFixtures(unittest.TestCase):
     def test_oversized_but_valid(self):
         """10k clients, match at the end — bounded work, correct result."""
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             fixture = [client(cls="foot", ws=i) for i in range(10000)]
             fixture.append(client(cls="Bitwarden", ws=7, pid=4242))
             out, _ = run_clients(fixture, proc_root=root)
@@ -310,7 +679,7 @@ class TestHostileFixtures(unittest.TestCase):
         """A class=Bitwarden client with a bogus/absent pid must be SKIPPED
         (fail closed), never trusted on class alone (round-2 fix)."""
         with tempfile.TemporaryDirectory() as root:
-            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron /usr/lib/bitwarden/app.asar\x00")
+            make_proc_fixture(root, 4242, b"/usr/lib/electron39/electron\x00/usr/lib/bitwarden/app.asar\x00")
             for bogus in [None, 0, 1, -1, "abc", [4242]]:
                 out, _ = run_clients([client(pid=bogus)], proc_root=root)
                 self.assertEqual(out, "0 none", f"pid {bogus!r} not failed-closed")
@@ -473,7 +842,7 @@ class TestFixContract(unittest.TestCase):
             return h.read()
 
     def test_m3_bash_die_on_read_error(self):
-        """M3 bash half: initial PRESENT=2 must die; clients_state maps empty AND
+        """M3 bash half: initial PRESENT=2 must die; capture_state maps empty AND
         '2' to error (never absence) — guards the consumer, not just the helper."""
         src = self._src("bitwarden-dropdown")
         self.assertIn('if [ "$PRESENT" = "2" ]; then die', src)
