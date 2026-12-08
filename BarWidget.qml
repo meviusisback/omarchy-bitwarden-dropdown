@@ -30,10 +30,14 @@ Panel {
   // This file only owns the shown mark.
   readonly property color barInk: bar ? bar.barForeground : Commons.Color.foreground
 
-  // What the slot is drawn on, as far as the facade can tell: only an opaque bar
-  // has a surface the plugin can name. A clear bar draws over the wallpaper and a
-  // glassy one blends with it, and Ui/PluginBarApi.qml exposes neither, so this
-  // stays transparent there and the mark keeps the ink.
+  // What the slot is drawn on, as far as the facade can tell. Two cases hide
+  // here and they are not one. A CLEAR bar is detectable — the shell sets
+  // transparent for background "none" (plugins/bar/Bar.qml:841), or a fill is
+  // configured below full alpha — and leaves no nameable surface, so the mark
+  // keeps the ink. A GLASSY bar is not detectable at all: Bar.qml:845 keeps it a
+  // separate flag and :126/:2172 paint it at min(alpha, 0.35) while the facade
+  // still reports the theme's opaque background, so the tint is computed against
+  // a colour the bar never paints. That is the residue, not a solved case.
   readonly property color barSurface:
     bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
 
