@@ -23,8 +23,13 @@ app — no CLI, no session token in the plugin.
 ## What it does
 
 - **Bar widget** (`BarWidget.qml`, plugin `meviusisback.bitwarden`): shield
-  button, click = toggle, state probed every 2 s. It never touches secrets: it
-  only reads `VISIBLE=0/1` and never logs raw output.
+  button, click = toggle, state probed every 2 s. A shown dropdown also gets the
+  bar's own open-panel dash under the shield, and the mark's colour is measured
+  against the bar it is drawn on: the accent's hue is kept and walked toward the
+  bar's own ink until it reads. On a clear or glassy bar the surface cannot be
+  sampled, so the mark falls back to the bar ink and the dash carries the state.
+  It never touches secrets: it only reads `VISIBLE=0/1` and never logs raw
+  output.
 - **Dropdown on a special workspace**: the Bitwarden window lives hidden and
   appears as an overlay when you call it, from any workspace.
 - **Global keybind `SUPER + SHIFT + B`** → `~/.local/bin/bitwarden-dropdown toggle`.

@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "ActiveMark.js" as ActiveMark
 
 // Bar widget for the Bitwarden dropdown. Single shield button: click toggles
 // the real Bitwarden app on special:bitwarden; the icon tracks visibility
@@ -22,6 +23,30 @@ Panel {
 
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
+
+  // The slot draws with the bar's own ink, never the theme text: the inherited
+  // Ui/WidgetButton.qml:12 default binds foreground to bar.barForeground, the one
+  // bar colour adapted to what the bar is drawn over (Ui/PluginBarApi.qml:15).
+  // This file only owns the shown mark.
+  readonly property color barInk: bar ? bar.barForeground : Commons.Color.foreground
+
+  // What the slot is drawn on, as far as the facade can tell. Two cases hide
+  // here and they are not one. A CLEAR bar is detectable — the shell sets
+  // transparent for background "none" (plugins/bar/Bar.qml:841), or a fill is
+  // configured below full alpha — and leaves no nameable surface, so the mark
+  // keeps the ink. A GLASSY bar is not detectable at all: Bar.qml:845 keeps it a
+  // separate flag and :126/:2172 paint it at min(alpha, 0.35) while the facade
+  // still reports the theme's opaque background, so the tint is computed against
+  // a colour the bar never paints. That is the residue, not a solved case.
+  readonly property color barSurface:
+    bar && !bar.transparent && bar.background.a >= 0.99 ? bar.background : "transparent"
+
+  // Shown mark: the accent's hue, walked toward the bar ink until it holds its
+  // floor on the surface it lands on. The accent alone is chosen against the
+  // theme background, so on a clear or pale bar it can vanish (Frost #9bb0c2
+  // over #8a9bab is 1.28:1). See ActiveMark.js.
+  readonly property color activeInk: ActiveMark.derive(root.accent, root.barInk, root.barSurface)
+
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   property bool appVisible: false
@@ -163,10 +188,43 @@ Panel {
       : "Bitwarden: hidden (SUPER + SHIFT + B to show)"
     active: root.appVisible
     useActiveColor: true
-    activeColor: root.accent
+    activeColor: root.activeInk
 
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) root.runToggle()
+    }
+  }
+
+  // The bar's own open-panel mark (plugins/bar/Bar.qml:3344-3371): a rounded
+  // dash on the slot's inner edge, the vocabulary the bar already uses for a
+  // module whose panel is up. Same geometry, drawn in the derived mark colour -
+  // and it is a shape, so "shown" still reads where the tint has to fall back
+  // to the bar ink.
+  Rectangle {
+    id: openMark
+
+    readonly property int inset: Style.space(2)
+
+    visible: opacity > 0
+    opacity: root.appVisible ? 0.9 : 0
+    color: root.activeInk
+    radius: Math.min(width, height) / 2
+    width: root.bar && root.bar.vertical
+      ? Style.space(2)
+      : Math.max(Style.space(10), Math.round(root.width * 0.55))
+    height: root.bar && root.bar.vertical
+      ? Math.max(Style.space(10), Math.round(root.height * 0.55))
+      : Style.space(2)
+    x: root.bar && root.bar.vertical
+      ? (root.bar.position === "left" ? parent.width - width - inset : inset)
+      : Math.floor((parent.width - width) / 2)
+    y: root.bar && root.bar.vertical
+      ? Math.floor((parent.height - height) / 2)
+      : (root.bar && root.bar.position === "top" ? parent.height - height - inset : inset)
+    z: 50
+
+    Behavior on opacity {
+      NumberAnimation { duration: Style.duration(120) }
     }
   }
 
